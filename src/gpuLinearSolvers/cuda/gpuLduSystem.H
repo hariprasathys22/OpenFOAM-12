@@ -36,8 +36,9 @@ Description
 
     Solution uses iterative refinement: the residual, normalisation factor and
     convergence checks are evaluated in double precision on the GPU, while the
-    correction equation is solved with a Jacobi-preconditioned Krylov method
-    in full, mixed (single precision matrix) or single precision.
+    correction equation is solved with a Jacobi- or Chebyshev-preconditioned
+    Krylov method in full, mixed (single precision matrix) or single
+    precision.
 
     All errors are reported by throwing std::runtime_error.
 
@@ -81,6 +82,21 @@ enum class Precision
 };
 
 
+//- Preconditioner of the correction solve
+enum class Preconditioner
+{
+    //- Diagonal (Jacobi) preconditioning
+    Jacobi,
+
+    //- Chebyshev polynomial of the Jacobi-scaled matrix D^-1 A over the
+    //  eigenvalue interval [lambdaMax/chebyshevRatio, lambdaMax], with
+    //  lambdaMax the Gershgorin bound. Symmetric positive definite matrices
+    //  (PCG) only. Each application costs chebyshevDegree - 1 matrix-vector
+    //  products.
+    Chebyshev
+};
+
+
 //- Solver controls
 struct Controls
 {
@@ -97,6 +113,16 @@ struct Controls
 
     //- Precision of the correction solve
     Precision precision;
+
+    //- Preconditioner of the correction solve
+    Preconditioner preconditioner;
+
+    //- Degree of the Chebyshev polynomial (>= 1)
+    int chebyshevDegree;
+
+    //- Ratio of the largest to the smallest eigenvalue targeted by the
+    //  Chebyshev polynomial (> 1)
+    double chebyshevRatio;
 };
 
 

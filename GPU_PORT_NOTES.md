@@ -175,6 +175,7 @@ p
 {
     solver          GPUPCG;
     precision       mixed;
+    gpuPreconditioner Chebyshev;  // default Jacobi; see section 5
     tolerance       1e-7;
     relTol          0.01;
     maxIter         20000;      // Jacobi PCG needs many iterations on big meshes
@@ -192,14 +193,33 @@ pFinal { $p; relTol 0; }
 ```
 
 Extra controls: `innerRelTol` (default 0; 1e-3 for `single`),
-`maxRefinements` (default 50). `DebugSwitches { lduMatrix 2; }` in the
+`maxRefinements` (default 50), `gpuPreconditioner` (`Jacobi`/`Chebyshev`,
+GPUPCG only), `chebyshevDegree` (4), `chebyshevRatio` (30). `DebugSwitches { lduMatrix 2; }` in the
 controlDict prints the refinement count per solve.
 
 ### Test cases (already set up in this distro)
 
-`~/cuda/runs/pitzDaily_x1/` (12,225 cells) and `~/cuda/runs/pitzDaily_x8/`
-(782,400 cells, cell counts ×8 in x and y, fixed Δt = 1e-5, 5 steps, no
-writes). Each has `base/`, `cpuRef/`, `gpuMixed/`, `gpuDouble/`.
+**Use the regression script** (builds the cases from the tutorial, caches the
+mesh, reuses finished runs, prints a table with time, p iterations and field
+relative L2 vs the CPU reference):
+
+```sh
+src/gpuLinearSolvers/test/gpuRegression -help
+src/gpuLinearSolvers/test/gpuRegression                  # x1 + x8, default variants
+src/gpuLinearSolvers/test/gpuRegression -mesh x8 gpuChebyshev \
+    cheb8="precision mixed; gpuPreconditioner Chebyshev; chebyshevDegree 8;"
+```
+
+Runs go to `~/cuda/runs/regression/pitzDaily_{x1,x8}/<variant>`, table in
+`summary`. x1: 12,225 cells to t = 0.05 (adjustable Δt). x8: 782,400 cells,
+**5 fixed steps of Δt = 1e-6** (max Co ≈ 1.4).
+
+Older hand-made cases: `~/cuda/runs/pitzDaily_x1/` and
+`~/cuda/runs/pitzDaily_x8/` (Δt = 1e-5, 5 steps, no writes). Each has
+`base/`, `cpuRef/`, `gpuMixed/`, `gpuDouble/`. **The old x8 setup is
+unstable**: max Co goes 0.25 → 11 → 114 → 239 over the 5 steps, so its
+fields can't be compared (kept for timing history in
+`~/cuda/runs/regression/pitzDaily_x8_dt1e-5_unstable`).
 
 ```sh
 cd ~/cuda/runs/pitzDaily_x8/gpuMixed && foamMultiRun > log.foamMultiRun 2>&1
@@ -240,6 +260,41 @@ nsys stats -r cuda_gpu_kern_sum,cuda_api_sum prof.nsys-rep
 - **The bottleneck is the Jacobi preconditioner**: ~5,900 PCG iterations vs
   46 for GAMG.
 
+### Chebyshev preconditioner (`gpuPreconditioner Chebyshev`)
+
+Polynomial in D⁻¹A over [λmax/`chebyshevRatio`, λmax], λmax = Gershgorin
+bound (one GPU reduction per new matrix). Fused kernel per degree:
+SpMV + residual + Chebyshev update + (last step) r·z. Uses the PCG `y`/`t`
+work vectors. GPUPCG only (fatal error for GPUPBiCGStab). Default stays
+`Jacobi`; defaults when enabled: degree 4, ratio 30.
+
+Regression results (`gpuRegression`, all `precision mixed`):
+
+| x1 (12k), t = 0.05 | avg p it | time |
+|---|---|---|
+| CPU GAMG (ref) | 10.6 | 8.6 s |
+| GPU Jacobi | 693 | 40.6 s |
+| GPU Chebyshev deg 2 | 345 | 21.4 s |
+| **GPU Chebyshev deg 4** | 180 | **14.0 s** |
+| GPU Chebyshev deg 8 | 105 | 10.8 s |
+
+| x8 (782k), 5 × Δt 1e-6 | avg p it | time |
+|---|---|---|
+| CPU GAMG (ref) | 41.8 | 45.8 s |
+| CPU PCG + DIC | 1643 | 178.7 s |
+| GPU Jacobi (double / mixed) | 5803 | 29.6 / 30.4 s |
+| **GPU Chebyshev deg 4** (ratio 30) | 1546 | **21.9 s** |
+| GPU Chebyshev deg 4, ratio 10 / 100 | 1737 / 1469 | 24.1 / 21.3 s |
+| GPU Chebyshev deg 8 / 16 | 909 / 607 | 23.5 / 27.7 s |
+
+- Small meshes gain most (fewer outer iterations = fewer host syncs).
+- On x8 degree 4 is the sweet spot: higher degrees cut iterations but add
+  SpMVs. ~8 s of the x8 time is still assembly + transfers.
+- Accuracy (x8): all GPU variants agree to 3 digits. p differs from GAMG by
+  13.9% L2, **but CPU PCG+DIC differs from GAMG by the same 13.9%**: it is the
+  sensitivity of the impulsive start to the solver/tolerances, not a GPU
+  error. GPU vs CPU PCG: p 2.7%, U 0.3%.
+
 ---
 
 ## 6. Gotchas learned
@@ -259,9 +314,16 @@ nsys stats -r cuda_gpu_kern_sum,cuda_api_sum prof.nsys-rep
 - **MPI under WSL2 is erratic**: 32-rank runs had random 70–170 s stalls in
   single time steps (with `--bind-to core` and `--mca btl self,sm` too).
   Don't trust MPI timings on WSL2 for benchmarks.
-- **Courant number**: the ×8 mesh with Δt = 1e-5 runs at Co ≈ 11, which makes
-  the CPU smoothSolver U solves heavy. Use a smaller Δt or `adjustTimeStep`
-  for physically meaningful comparisons.
+- **Courant number**: the old ×8 setup (Δt = 1e-5) is unstable (Co 11 at
+  step 2, 239 at step 5). The regression x8 case uses Δt = 1e-6 (Co ≈ 1.4).
+- **Files created from Windows tools get CRLF** (editing existing files keeps
+  LF). Check with `grep -c $'\r' file`.
+- **`/usr/local/cuda` is a symlink to the toolkit**, so `Allwmake` finds
+  `nvcc` even in non-interactive shells where `~/.bashrc` isn't sourced. For
+  scripts run via `wsl.exe bash script.sh`, source the OpenFOAM `etc/bashrc`
+  explicitly.
+- **`foamMultiRun` indents its log lines** (`        ExecutionTime = ...`,
+  `        End`); anchor greps with `^\s*`.
 - **WSL + systemd**: `/tmp` written from Windows isn't visible to the distro
   in some cases; put scratch scripts in `$HOME`.
 - **Don't install a Linux NVIDIA driver inside WSL**; the GPU comes from the
@@ -278,8 +340,10 @@ nsys stats -r cuda_gpu_kern_sum,cuda_api_sum prof.nsys-rep
      as PCG preconditioner), or
    - wrap NVIDIA AmgX as another `lduMatrix::solver` (needs AmgX built from
      source against CUDA 13.1).
-   Cheaper interim options: Chebyshev polynomial or block-Jacobi/ILU(0)
-   (cuSPARSE) preconditioning.
+   Cheaper interim options: block-Jacobi/ILU(0) (cuSPARSE) preconditioning.
+   *Done:* Chebyshev polynomial preconditioning (3.75× fewer iterations,
+   1.4× faster on x8, 2.9× on x1). AMG remains the big win: Chebyshev is the
+   natural AMG smoother, so the new kernels can be reused.
 2. **Reduce host syncs**: check convergence every k iterations instead of
    every iteration; use CUDA Graphs for the iteration kernel sequence. Matters
    most for small meshes.
@@ -289,6 +353,5 @@ nsys stats -r cuda_gpu_kern_sum,cuda_api_sum prof.nsys-rep
 4. **Coupled interfaces**: handle cyclic patches on the GPU (interface
    coefficients in the SpMV) so cases like `pipeCyclic` don't fall back.
 5. **Multi-GPU / MPI**: processor-boundary halo exchange in the SpMV.
-6. **Regression tests**: script the pitzDaily x1/x8 comparison (field
-   relative L2 vs `cpuRef`, iteration counts, timings) so every change is
-   checked the same way.
+6. **Regression tests**: *done*, `src/gpuLinearSolvers/test/gpuRegression`.
+   Run it before/after every change.

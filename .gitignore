@@ -87,3 +87,6 @@ doc/Doxygen/DTAGS
 
 # Ignore the tutorialsTest directory
 /tutorialsTest
+
+# Ignore the top-level build log
+/log.Allwmake

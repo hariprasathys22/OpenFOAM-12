@@ -119,6 +119,48 @@ void Foam::gpuLduSolver::readControls()
         "maxRefinements",
         50
     );
+
+    const word preconditioner
+    (
+        controlDict_.lookupOrDefault<word>("gpuPreconditioner", "Jacobi")
+    );
+
+    if (preconditioner == "Jacobi")
+    {
+        preconditioner_ = gpuLinearSolvers::Preconditioner::Jacobi;
+    }
+    else if (preconditioner == "Chebyshev")
+    {
+        preconditioner_ = gpuLinearSolvers::Preconditioner::Chebyshev;
+    }
+    else
+    {
+        FatalIOErrorInFunction(controlDict_)
+            << "Unknown gpuPreconditioner " << preconditioner
+            << " for field " << fieldName_ << nl
+            << "Valid gpuPreconditioners are: (Jacobi Chebyshev)"
+            << exit(FatalIOError);
+    }
+
+    chebyshevDegree_ = controlDict_.lookupOrDefault<label>
+    (
+        "chebyshevDegree",
+        4
+    );
+
+    chebyshevRatio_ = controlDict_.lookupOrDefault<scalar>
+    (
+        "chebyshevRatio",
+        30
+    );
+
+    if (chebyshevDegree_ < 1 || chebyshevRatio_ <= 1)
+    {
+        FatalIOErrorInFunction(controlDict_)
+            << "Invalid Chebyshev controls for field " << fieldName_ << nl
+            << "chebyshevDegree must be >= 1 and chebyshevRatio > 1"
+            << exit(FatalIOError);
+    }
 }
 
 
@@ -160,6 +202,21 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
     controls.innerRelTol = innerRelTol_;
     controls.maxRefinements = maxRefinements_;
     controls.precision = precision_;
+    controls.preconditioner = preconditioner_;
+    controls.chebyshevDegree = chebyshevDegree_;
+    controls.chebyshevRatio = chebyshevRatio_;
+
+    if
+    (
+        preconditioner_ == gpuLinearSolvers::Preconditioner::Chebyshev
+     && method != gpuLinearSolvers::Method::PCG
+    )
+    {
+        FatalIOErrorInFunction(controlDict_)
+            << "gpuPreconditioner Chebyshev is only supported by GPUPCG"
+            << " (field " << fieldName_ << ")"
+            << exit(FatalIOError);
+    }
 
     gpuLinearSolvers::Result result;
 
@@ -276,7 +333,10 @@ Foam::gpuLduSolver::gpuLduSolver
     ),
     precision_(gpuLinearSolvers::Precision::mixed),
     innerRelTol_(0),
-    maxRefinements_(50)
+    maxRefinements_(50),
+    preconditioner_(gpuLinearSolvers::Preconditioner::Jacobi),
+    chebyshevDegree_(4),
+    chebyshevRatio_(30)
 {
     // The base-class constructor cannot dispatch to this readControls
     readControls();

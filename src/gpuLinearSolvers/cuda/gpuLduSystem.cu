@@ -316,6 +316,50 @@ __global__ void toSingleKernel
 }
 
 
+//- Gershgorin bound of the largest eigenvalue of D^-1 A:
+//      max_i sum_j |a_ij|/|a_ii|
+//  as the bit pattern of the non-negative double, which orders as an integer
+__global__ void gershgorinKernel
+(
+    const int n,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const double* __restrict__ vals,
+    unsigned long long* __restrict__ maxBits
+)
+{
+    double bound = 0;
+
+    GRID_STRIDE(i, n)
+    {
+        double absSum = 0;
+        double absDiag = 0;
+        for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+        {
+            absSum += fabs(vals[k]);
+            if (col[k] == i) absDiag = fabs(vals[k]);
+        }
+
+        // Rows with a zero diagonal are preconditioned with 1
+        bound = fmax(bound, absDiag != 0 ? absSum/absDiag : absSum);
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        bound = fmax(bound, __shfl_down_sync(0xffffffff, bound, offset));
+    }
+
+    if ((threadIdx.x & 31) == 0)
+    {
+        atomicMax
+        (
+            maxBits,
+            static_cast<unsigned long long>(__double_as_longlong(bound))
+        );
+    }
+}
+
+
 template<class T>
 __global__ void invDiagKernel
 (
@@ -573,6 +617,8 @@ __global__ void pcgScalarKernel(Scalars* s)
 }
 
 
+//- e += alpha p, r -= alpha q and, if invD is not null, the Jacobi
+//  preconditioned z = D^-1 r and r.z
 template<class TA, class TV>
 __global__ void pcgUpdateKernel
 (
@@ -599,16 +645,92 @@ __global__ void pcgUpdateKernel
         e[i] += alpha*p[i];
         const TV ri = rr[i] - alpha*q[i];
         rr[i] = ri;
-        const TV zi = static_cast<TV>(invD[i])*ri;
-        z[i] = zi;
 
         const double rid = static_cast<double>(ri);
-        rz += rid*static_cast<double>(zi);
         l1 += fabs(rid);
+
+        if (invD)
+        {
+            const TV zi = static_cast<TV>(invD[i])*ri;
+            z[i] = zi;
+            rz += rid*static_cast<double>(zi);
+        }
     }
 
-    blockAtomicAdd(rz, &s->rzNew);
+    if (invD) blockAtomicAdd(rz, &s->rzNew);
     blockAtomicAdd(l1, &s->l1);
+}
+
+
+// Chebyshev preconditioner: z ~= (D^-1 A)^-1 D^-1 r by the Chebyshev
+// iteration (Saad, Iterative Methods for Sparse Linear Systems, Alg. 12.1)
+// from z = 0, with the residual of each step evaluated explicitly
+
+//- d = D^-1 r/theta, z = d and, if rzAcc is not null, rzAcc += r.z
+template<class TA, class TV>
+__global__ void chebyshevInitKernel
+(
+    const int n,
+    const TA* __restrict__ invD,
+    const TV* __restrict__ r,
+    const TV invTheta,
+    TV* __restrict__ d,
+    TV* __restrict__ z,
+    double* __restrict__ rzAcc
+)
+{
+    double rz = 0;
+
+    GRID_STRIDE(i, n)
+    {
+        const TV di = static_cast<TV>(invD[i])*r[i]*invTheta;
+        d[i] = di;
+        z[i] = di;
+        rz += static_cast<double>(r[i])*static_cast<double>(di);
+    }
+
+    if (rzAcc) blockAtomicAdd(rz, rzAcc);
+}
+
+
+//- d = c1 d + c2 D^-1 (r - A zIn), zOut = zIn + d and, if rzAcc is not null,
+//  rzAcc += r.zOut
+template<class TA, class TV>
+__global__ void chebyshevStepKernel
+(
+    const int n,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const TA* __restrict__ vals,
+    const TV* __restrict__ diagCorr,
+    const TA* __restrict__ invD,
+    const TV* __restrict__ r,
+    const TV* __restrict__ zIn,
+    TV* __restrict__ zOut,
+    TV* __restrict__ d,
+    const TV c1,
+    const TV c2,
+    double* __restrict__ rzAcc
+)
+{
+    double rz = 0;
+
+    GRID_STRIDE(i, n)
+    {
+        TV Az = diagCorr ? diagCorr[i]*zIn[i] : TV(0);
+        for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+        {
+            Az += static_cast<TV>(vals[k])*zIn[col[k]];
+        }
+
+        const TV di = c1*d[i] + c2*static_cast<TV>(invD[i])*(r[i] - Az);
+        d[i] = di;
+        const TV zi = zIn[i] + di;
+        zOut[i] = zi;
+        rz += static_cast<double>(r[i])*static_cast<double>(zi);
+    }
+
+    if (rzAcc) blockAtomicAdd(rz, rzAcc);
 }
 
 
@@ -787,7 +909,9 @@ struct Workspace
 {
     DeviceArray<T> rr, rHat, p, v, y, z, t, e;
 
-    void resize(const int n, const Method method)
+    //- Resize for method. The Chebyshev preconditioner uses y and t, unused
+    //  by PCG, as work space.
+    void resize(const int n, const Method method, const bool chebyshev)
     {
         rr.resize(n);
         p.resize(n);
@@ -795,11 +919,48 @@ struct Workspace
         z.resize(n);
         e.resize(n);
 
+        if (method == Method::PBiCGStab || chebyshev)
+        {
+            y.resize(n);
+            t.resize(n);
+        }
+
         if (method == Method::PBiCGStab)
         {
             rHat.resize(n);
-            y.resize(n);
-            t.resize(n);
+        }
+    }
+};
+
+
+//- Coefficients of the Chebyshev preconditioner
+struct ChebyshevCoeffs
+{
+    int degree = 0;
+    double invTheta = 0;
+
+    // Coefficients of step j = 1 .. degree - 1 (index 0 unused)
+    std::vector<double> c1, c2;
+
+    //- Set for the eigenvalue interval [lambdaMin, lambdaMax]
+    void set(const int k, const double lambdaMin, const double lambdaMax)
+    {
+        const double theta = (lambdaMax + lambdaMin)/2;
+        const double delta = (lambdaMax - lambdaMin)/2;
+        const double sigma = theta/delta;
+
+        degree = k;
+        invTheta = 1/theta;
+        c1.assign(k, 0);
+        c2.assign(k, 0);
+
+        double rhoOld = 1/sigma;
+        for (int j = 1; j < k; j++)
+        {
+            const double rho = 1/(2*sigma - rhoOld);
+            c1[j] = rho*rhoOld;
+            c2[j] = 2*rho/delta;
+            rhoOld = rho;
         }
     }
 };
@@ -845,6 +1006,13 @@ struct LduSystem::Impl
     DeviceArray<double> x, b, r;
 
     DeviceArray<Scalars> scalars;
+
+    // Gershgorin bound of the eigenvalues of D^-1 A, < 0 if not evaluated
+    double lambdaMax = -1;
+    DeviceArray<unsigned long long> maxBits;
+
+    // Chebyshev preconditioner coefficients, degree 0 for Jacobi
+    ChebyshevCoeffs chebyshev;
 
     Workspace<float> work32;
     Workspace<double> work64;
@@ -962,6 +1130,7 @@ struct LduSystem::Impl
         vals32.clear();
         invD32.clear();
         coeffs32Valid = false;
+        lambdaMax = -1;
 
         x.resize(n);
         b.resize(n);
@@ -1033,6 +1202,72 @@ struct LduSystem::Impl
     }
 
 
+    //- Gershgorin bound of the eigenvalues of D^-1 A, evaluated once per
+    //  set of coefficients
+    double gershgorinBound()
+    {
+        if (lambdaMax < 0)
+        {
+            maxBits.resize(1);
+            maxBits.zero();
+
+            gershgorinKernel<<<grid(nCells), blockSize>>>
+            (
+                nCells, rowPtr.get(), col.get(), vals64.get(), maxBits.get()
+            );
+            GPU_CHECK_LAUNCH();
+
+            unsigned long long bits = 0;
+            maxBits.download(&bits, 1);
+            std::memcpy(&lambdaMax, &bits, sizeof(double));
+        }
+
+        return lambdaMax;
+    }
+
+
+    //- z = M^-1 r with the Chebyshev preconditioner, rzAcc += r.z.
+    //  Uses w.y and w.t as work space.
+    template<class TA, class TV>
+    void applyChebyshev
+    (
+        const TA* A,
+        const TA* iD,
+        const TV* dC,
+        const TV* r,
+        Workspace<TV>& w,
+        double* rzAcc
+    )
+    {
+        const int n = nCells;
+        const int g = grid(n);
+        const int k = chebyshev.degree;
+
+        // Alternate the iterate between z and t so that it ends in z
+        TV* buf[2] = {w.z.get(), w.t.get()};
+        int cur = (k - 1) % 2;
+
+        chebyshevInitKernel<TA, TV><<<g, blockSize>>>
+        (
+            n, iD, r, static_cast<TV>(chebyshev.invTheta),
+            w.y.get(), buf[cur], k == 1 ? rzAcc : nullptr
+        );
+
+        for (int j = 1; j < k; j++)
+        {
+            chebyshevStepKernel<TA, TV><<<g, blockSize>>>
+            (
+                n, rowPtr.get(), col.get(), A, dC, iD, r,
+                buf[cur], buf[1 - cur], w.y.get(),
+                static_cast<TV>(chebyshev.c1[j]),
+                static_cast<TV>(chebyshev.c2[j]),
+                j == k - 1 ? rzAcc : nullptr
+            );
+            cur = 1 - cur;
+        }
+    }
+
+
     //- Solve A e = r/scale from e = 0 with matrix/preconditioner
     //  coefficients of type TA and Krylov vectors of type TV.
     //  The scaled residual has L1 norm startL1. Iterates until the L1 norm
@@ -1056,7 +1291,7 @@ struct LduSystem::Impl
         const int g = grid(n);
 
         Workspace<TV>& w = work(static_cast<TV*>(nullptr));
-        w.resize(n, method);
+        w.resize(n, method, chebyshev.degree > 0);
 
         const TA* A = vals(static_cast<TA*>(nullptr));
         const TA* iD = invD(static_cast<TA*>(nullptr));
@@ -1081,10 +1316,26 @@ struct LduSystem::Impl
 
         if (method == Method::PCG)
         {
-            pcgInitKernel<TA, TV><<<g, blockSize>>>
-            (
-                n, iD, w.rr.get(), w.z.get(), w.p.get(), sp
-            );
+            if (chebyshev.degree > 0)
+            {
+                applyChebyshev<TA, TV>(A, iD, dC, w.rr.get(), w, &sp->rzNew);
+
+                GPU_CHECK
+                (
+                    cudaMemcpyAsync
+                    (
+                        w.p.get(), w.z.get(), n*sizeof(TV),
+                        cudaMemcpyDeviceToDevice
+                    )
+                );
+            }
+            else
+            {
+                pcgInitKernel<TA, TV><<<g, blockSize>>>
+                (
+                    n, iD, w.rr.get(), w.z.get(), w.p.get(), sp
+                );
+            }
         }
         else
         {
@@ -1114,9 +1365,18 @@ struct LduSystem::Impl
 
                 pcgUpdateKernel<TA, TV><<<g, blockSize>>>
                 (
-                    n, iD, w.p.get(), w.v.get(),
+                    n, chebyshev.degree > 0 ? nullptr : iD,
+                    w.p.get(), w.v.get(),
                     w.e.get(), w.rr.get(), w.z.get(), sp
                 );
+
+                if (chebyshev.degree > 0)
+                {
+                    applyChebyshev<TA, TV>
+                    (
+                        A, iD, dC, w.rr.get(), w, &sp->rzNew
+                    );
+                }
 
                 pcgDirectionKernel<TV><<<g, blockSize>>>
                 (
@@ -1303,6 +1563,7 @@ void LduSystem::setCoeffs
     GPU_CHECK_LAUNCH();
 
     d.coeffs32Valid = false;
+    d.lambdaMax = -1;
 }
 
 
@@ -1326,8 +1587,50 @@ Result LduSystem::solve
 
     if (n == 0) return res;
 
+    if (c.preconditioner == Preconditioner::Chebyshev)
+    {
+        if (method != Method::PCG)
+        {
+            throw std::runtime_error
+            (
+                "Chebyshev preconditioning requires a symmetric matrix"
+                " and the PCG method"
+            );
+        }
+
+        if (c.chebyshevDegree < 1 || !(c.chebyshevRatio > 1))
+        {
+            throw std::runtime_error
+            (
+                "Chebyshev preconditioning requires chebyshevDegree >= 1"
+                " and chebyshevRatio > 1"
+            );
+        }
+    }
+
     d.x.upload(xHost, n);
     d.b.upload(bHost, n);
+
+    if (c.preconditioner == Preconditioner::Chebyshev)
+    {
+        const double lambdaMax = d.gershgorinBound();
+
+        if (lambdaMax > 0 && std::isfinite(lambdaMax))
+        {
+            d.chebyshev.set
+            (
+                c.chebyshevDegree, lambdaMax/c.chebyshevRatio, lambdaMax
+            );
+        }
+        else
+        {
+            d.chebyshev.degree = 0;
+        }
+    }
+    else
+    {
+        d.chebyshev.degree = 0;
+    }
 
     // Initial residual and normalisation factor
     d.scalars.zero();

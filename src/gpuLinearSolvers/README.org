@@ -4,10 +4,10 @@ Runtime-selectable =lduMatrix= solvers that solve the linear systems of any
 OpenFOAM solver module (e.g. run with =foamRun= or =foamMultiRun=) on an NVIDIA
 GPU. No changes to the solver applications are required.
 
-| Solver         | Matrices            | Method                            |
-|----------------+---------------------+-----------------------------------|
-| =GPUPCG=       | symmetric (e.g. p)  | Jacobi-preconditioned CG          |
-| =GPUPBiCGStab= | symmetric/asymmetric| Jacobi-preconditioned BiCGStab    |
+| Solver         | Matrices            | Method                                     |
+|----------------+---------------------+--------------------------------------------|
+| =GPUPCG=       | symmetric (e.g. p)  | Jacobi- or Chebyshev-preconditioned CG     |
+| =GPUPBiCGStab= | symmetric/asymmetric| Jacobi-preconditioned BiCGStab             |
 
 The LDU matrix is copied to the GPU in CSR form; the sparsity pattern is cached
 per mesh (region) and rebuilt only if the addressing changes. Systems are
@@ -62,11 +62,17 @@ Requires a double precision, 32-bit label build (=WM_PRECISION_OPTION=DP=,
 #+end_src
 
 Additional controls:
-| Keyword        | Description                                  | Default             |
-|----------------+----------------------------------------------+---------------------|
-| precision      | =double=, =mixed= or =single=                | =mixed=             |
-| innerRelTol    | L1 residual reduction of each inner solve    | 1e-3 =single=, 0    |
-| maxRefinements | Maximum number of iterative refinement steps | 50                  |
+| Keyword           | Description                                  | Default          |
+|-------------------+----------------------------------------------+------------------|
+| precision         | =double=, =mixed= or =single=                | =mixed=          |
+| innerRelTol       | L1 residual reduction of each inner solve    | 1e-3 =single=, 0 |
+| maxRefinements    | Maximum number of iterative refinement steps | 50               |
+| gpuPreconditioner | =Jacobi= or =Chebyshev= (=GPUPCG= only)      | =Jacobi=         |
+| chebyshevDegree   | Degree of the Chebyshev polynomial           | 4                |
+| chebyshevRatio    | Eigenvalue ratio of the Chebyshev interval   | 30               |
+
+The =preconditioner= keyword is not used by the GPU path; it selects the
+preconditioner of the CPU fallback solver (see Limitations).
 
 Precisions of the inner (correction) solve:
 - =double=: double precision matrix and vectors.
@@ -77,12 +83,35 @@ Precisions of the inner (correction) solve:
 - =single=: single precision matrix and vectors. Loses Krylov conjugacy on
   ill-conditioned systems; not recommended.
 
+Preconditioners of the inner solve:
+- =Jacobi=: diagonal scaling.
+- =Chebyshev=: Chebyshev polynomial of the Jacobi-scaled matrix D^-1 A over
+  the eigenvalue interval [lambdaMax/chebyshevRatio, lambdaMax], where
+  lambdaMax is the Gershgorin bound evaluated on the GPU. The polynomial is a
+  fixed symmetric positive definite operator, so it is valid for CG. Each
+  application costs chebyshevDegree - 1 matrix-vector products, so the
+  reported iteration count falls by a larger factor than the solution time.
+
+** Regression tests
+
+=test/gpuRegression= builds the pitzDaily case on the standard (x1, 12k
+cells) and refined (x8, 782k cells) meshes from the tutorial, runs the CPU
+reference and GPU variants with =foamMultiRun=, and tabulates the run time, p
+iteration counts and relative L2 differences of p and U from the CPU
+reference:
+#+begin_src sh
+    src/gpuLinearSolvers/test/gpuRegression -help
+    src/gpuLinearSolvers/test/gpuRegression -mesh x8 gpuMixed gpuChebyshev \
+        cheb8="precision mixed; gpuPreconditioner Chebyshev; chebyshevDegree 8;"
+#+end_src
+
 ** Limitations
 
 - Parallel (MPI) runs and matrices with coupled interfaces (cyclic, AMI,
   processor, ...) fall back to the CPU =PCG=/=PBiCGStab= solvers (DIC/DILU
   preconditioning unless =preconditioner= is specified), with a warning.
-- Jacobi preconditioning needs many more iterations than DIC or GAMG for
-  pressure; the GPU is faster only for large meshes (order 10^5 cells or more).
+- Jacobi and Chebyshev preconditioning need many more iterations than DIC or
+  GAMG for pressure; the GPU is faster only for large meshes (order 10^5
+  cells or more).
 - Matrix assembly remains on the CPU; the matrix, source and solution are
   transferred for every solve.

@@ -30,8 +30,8 @@ Description
     The matrix is copied to the GPU in CSR form (the sparsity pattern is cached
     per mesh) and solved by iterative refinement: residuals, the OpenFOAM
     normalisation factor and convergence checks are evaluated in double
-    precision, the correction equation is solved with a Jacobi-preconditioned
-    Krylov method in one of the precisions:
+    precision, the correction equation is solved with a Jacobi- or
+    Chebyshev-preconditioned Krylov method in one of the precisions:
       - double: double precision matrix and vectors
       - mixed:  single precision matrix and preconditioner, double precision
                 vectors; reduces memory traffic while retaining the double
@@ -48,7 +48,16 @@ Description
         precision      | double, mixed or single           | mixed
         innerRelTol    | Inner solve relative L1 reduction | 1e-3 (single), 0
         maxRefinements | Maximum iterative refinement steps | 50
+        gpuPreconditioner | Jacobi or Chebyshev (GPUPCG only) | Jacobi
+        chebyshevDegree | Chebyshev polynomial degree      | 4
+        chebyshevRatio | Chebyshev eigenvalue interval ratio | 30
     \endtable
+
+    The Chebyshev preconditioner is a polynomial in the Jacobi-scaled matrix
+    D^-1 A over the eigenvalue interval [lambdaMax/chebyshevRatio, lambdaMax],
+    with lambdaMax the Gershgorin bound. Each application costs
+    chebyshevDegree - 1 matrix-vector products. The preconditioner keyword
+    remains that of the CPU fallback solver.
 
 SourceFiles
     gpuLduSolver.C
@@ -86,6 +95,15 @@ protected:
 
         //- Maximum number of iterative refinement steps
         label maxRefinements_;
+
+        //- Preconditioner of the correction solve
+        gpuLinearSolvers::Preconditioner preconditioner_;
+
+        //- Degree of the Chebyshev preconditioner polynomial
+        label chebyshevDegree_;
+
+        //- Eigenvalue ratio targeted by the Chebyshev preconditioner
+        scalar chebyshevRatio_;
 
 
     // Protected Member Functions

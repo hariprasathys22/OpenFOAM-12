@@ -1,0 +1,414 @@
+#!/bin/bash
+#------------------------------------------------------------------------------
+# =========                 |
+# \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+#  \\    /   O peration     | Website:  https://openfoam.org
+#   \\  /    A nd           | Copyright (C) 2026 OpenFOAM Foundation
+#    \\/     M anipulation  |
+#------------------------------------------------------------------------------
+# License
+#     This file is part of OpenFOAM.
+#
+#     OpenFOAM is free software: you can redistribute it and/or modify it
+#     under the terms of the GNU General Public License as published by
+#     the Free Software Foundation, either version 3 of the License, or
+#     (at your option) any later version.
+#
+#     OpenFOAM is distributed in the hope that it will be useful, but WITHOUT
+#     ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+#     FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+#     for more details.
+#
+#     You should have received a copy of the GNU General Public License
+#     along with OpenFOAM.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Script
+#     gpuRegression
+#
+# Description
+#     Regression/benchmark of the GPU linear solvers on the incompressibleFluid
+#     pitzDaily case run with foamMultiRun. For each mesh and solver variant
+#     the case is cloned from a cached base case and run, then the execution
+#     time, p iteration counts and the relative L2 differences of p and U from
+#     the CPU reference (tutorial GAMG/smoothSolver settings) are tabulated.
+#
+#------------------------------------------------------------------------------
+usage() {
+    exec 1>&2
+    while [ "$#" -ge 1 ]; do echo "$1"; shift; done
+    cat <<USAGE
+
+Usage: ${0##*/} [OPTIONS] [VARIANT ...]
+options:
+  -mesh <x1|x8>    mesh to run, may be repeated (default: x1 x8)
+  -root <dir>      run directory (default: \$HOME/cuda/runs/regression)
+  -rerun           re-run variants with existing results (incl. cpuRef)
+  -help            print the usage
+
+Meshes (pitzDaily, run with foamMultiRun + incompressibleFluid):
+  x1   12,225 cells,  endTime 0.05, adjustable time step
+  x8   782,400 cells, 5 fixed steps of 1e-6
+
+Variants (default: cpuRef gpuDouble gpuMixed gpuChebyshev):
+  cpuRef        tutorial settings (GAMG p, smoothSolver U), the reference
+  gpuDouble     GPUPCG/GPUPBiCGStab, precision double
+  gpuMixed      GPUPCG/GPUPBiCGStab, precision mixed
+  gpuChebyshev  as gpuMixed with p gpuPreconditioner Chebyshev
+  name="ctrls"  custom GPU variant: ctrls are added to the GPUPCG p controls,
+                e.g. cheb8="gpuPreconditioner Chebyshev; chebyshevDegree 8;"
+
+Results of existing variants are reused unless -rerun is given. The cpuRef
+variant is always run if it has no results, as the field differences are
+computed relative to it. The table is also written to <root>/pitzDaily_<mesh>/
+summary.
+
+USAGE
+    exit 1
+}
+
+error() {
+    echo "Error: $*" 1>&2
+    exit 1
+}
+
+meshes=()
+root="$HOME/cuda/runs/regression"
+rerun=""
+variants=()
+
+while [ "$#" -gt 0 ]
+do
+    case "$1" in
+    -h | -help)
+        usage
+        ;;
+    -mesh)
+        [ "$#" -ge 2 ] || usage "'$1' option requires an argument"
+        case "$2" in
+            x1|x8) meshes+=("$2") ;;
+            *) usage "Unknown mesh '$2'" ;;
+        esac
+        shift 2
+        ;;
+    -root)
+        [ "$#" -ge 2 ] || usage "'$1' option requires an argument"
+        root="$2"
+        shift 2
+        ;;
+    -rerun)
+        rerun=yes
+        shift
+        ;;
+    -*)
+        usage "Invalid option '$1'"
+        ;;
+    *)
+        variants+=("$1")
+        shift
+        ;;
+    esac
+done
+
+[ "${#meshes[@]}" -gt 0 ] || meshes=(x1 x8)
+[ "${#variants[@]}" -gt 0 ] \
+ || variants=(cpuRef gpuDouble gpuMixed gpuChebyshev)
+
+[ -n "$WM_PROJECT_DIR" ] || error "OpenFOAM environment not set"
+command -v foamMultiRun > /dev/null || error "foamMultiRun not found"
+python3 -c "import numpy" 2> /dev/null || error "python3 with numpy required"
+
+tutorial="$FOAM_TUTORIALS/incompressibleFluid/pitzDaily"
+
+
+# Additional GPUPCG p controls of a GPU variant, or "cpu" for the reference
+variantControls() {
+    case "$1" in
+        cpuRef)         echo "cpu" ;;
+        gpuDouble)      echo "precision double;" ;;
+        gpuMixed)       echo "precision mixed;" ;;
+        gpuChebyshev)   echo "precision mixed; gpuPreconditioner Chebyshev;" ;;
+        *=*)            echo "${1#*=}" ;;
+        *)              error "Unknown variant '$1'" ;;
+    esac
+}
+
+# Check the variants before running anything
+for variant in "${variants[@]}"
+do
+    variantControls "$variant" > /dev/null || exit 1
+done
+
+
+# Create the meshed base case for mesh $1 in directory $2
+makeBase() {
+    local mesh="$1"
+    local dir="$2"
+
+    [ -d "$dir/constant/polyMesh" ] && return 0
+
+    echo "Creating base case $dir"
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp -r "$tutorial/0" "$tutorial/constant" "$tutorial/system" "$dir"
+
+    if [ "$mesh" = x8 ]
+    then
+        # Multiply the hex block cell counts in x and y by 8
+        awk '
+            prevHex && /^ *\( *[0-9]+ +[0-9]+ +[0-9]+ *\) *$/ {
+                gsub(/[()]/, "")
+                printf "    (%d %d %d)\n", 8*$1, 8*$2, $3
+                prevHex = 0
+                next
+            }
+            { prevHex = /^ *hex / }
+            { print }
+        ' "$FOAM_TUTORIALS/resources/blockMesh/pitzDaily" \
+            > "$dir/system/blockMeshDict"
+    else
+        cp "$FOAM_TUTORIALS/resources/blockMesh/pitzDaily" \
+            "$dir/system/blockMeshDict"
+    fi
+
+    (
+        cd "$dir" || exit 1
+
+        controlDict=system/controlDict
+        foamDictionary -entry application -set foamMultiRun $controlDict
+        foamDictionary -entry solver -remove $controlDict
+
+        if [ "$mesh" = x8 ]
+        then
+            foamDictionary -entry endTime -set 5e-06 $controlDict
+            foamDictionary -entry deltaT -set 1e-06 $controlDict
+            foamDictionary -entry adjustTimeStep -set no $controlDict
+            foamDictionary -entry writeControl -set timeStep $controlDict
+            foamDictionary -entry writeInterval -set 5 $controlDict
+        else
+            foamDictionary -entry endTime -set 0.05 $controlDict
+        fi
+
+        cat >> $controlDict <<EOF
+
+regionSolvers
+{
+    region0         incompressibleFluid;
+}
+EOF
+
+        blockMesh > log.blockMesh 2>&1
+    ) > /dev/null || error "Creating $dir failed, see $dir/log.blockMesh"
+}
+
+
+# Write the GPU solver controls with the additional p controls $2 into the
+# fvSolution of case $1
+writeGpuControls() {
+    cat > "$1/system/fvSolution" <<EOF
+FoamFile
+{
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      fvSolution;
+}
+
+solvers
+{
+    p
+    {
+        solver          GPUPCG;
+        tolerance       1e-07;
+        relTol          0.01;
+        maxIter         20000;
+        $2
+    }
+
+    pFinal
+    {
+        \$p;
+        relTol          0;
+    }
+
+    "(U|k|epsilon)"
+    {
+        solver          GPUPBiCGStab;
+        precision       mixed;
+        tolerance       1e-05;
+        relTol          0.1;
+    }
+
+    "(U|k|epsilon)Final"
+    {
+        \$U;
+        relTol          0;
+    }
+}
+
+PIMPLE
+{
+    nNonOrthogonalCorrectors 0;
+    nCorrectors         2;
+}
+EOF
+
+    echo 'libs ("libgpuLinearSolvers.so");' >> "$1/system/controlDict"
+}
+
+
+# Run variant $2 of mesh directory $1
+runVariant() {
+    local meshDir="$1"
+    local name="${2%%=*}"
+    local controls
+    controls="$(variantControls "$2")" || exit 1
+    local dir="$meshDir/$name"
+
+    if [ -z "$rerun" ] && [ -f "$dir/log.foamMultiRun" ] \
+    && grep -Eq '^\s*End\s*$' "$dir/log.foamMultiRun"
+    then
+        echo "Using existing $dir"
+        return 0
+    fi
+
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp -r "$meshDir/base/0" "$meshDir/base/constant" "$meshDir/base/system" \
+        "$dir"
+
+    [ "$controls" = cpu ] || writeGpuControls "$dir" "$controls"
+
+    echo "Running $dir"
+    (cd "$dir" && foamMultiRun > log.foamMultiRun 2>&1)
+
+    grep -Eq '^\s*End\s*$' "$dir/log.foamMultiRun" \
+     || echo "    Warning: $name did not complete, see $dir/log.foamMultiRun"
+}
+
+
+# Tabulate the results of variants $2... in mesh directory $1
+summarise() {
+    python3 - "$@" <<'EOF'
+import math
+import os
+import re
+import sys
+
+import numpy as np
+
+meshDir = sys.argv[1]
+names = [a.split("=", 1)[0] for a in sys.argv[2:]]
+if "cpuRef" not in names:
+    names.insert(0, "cpuRef")
+
+
+def latestTime(case):
+    times = []
+    for d in os.listdir(case):
+        try:
+            if float(d) > 0:
+                times.append((float(d), d))
+        except ValueError:
+            pass
+    return max(times)[1] if times else None
+
+
+def internalField(case, field):
+    t = latestTime(case)
+    if t is None:
+        return None
+    path = os.path.join(case, t, field)
+    if not os.path.isfile(path):
+        return None
+    text = open(path).read()
+    m = re.search(
+        r"internalField\s+nonuniform\s+List<\w+>\s*(\d+)\s*\((.*?)\n\)\s*;",
+        text, re.S)
+    if not m:
+        return None
+    values = m.group(2).replace("(", " ").replace(")", " ").split()
+    return np.array(values, dtype=float).reshape(int(m.group(1)), -1)
+
+
+def relL2(a, b):
+    if a is None or b is None or a.shape != b.shape:
+        return math.nan
+    return np.linalg.norm(a - b)/max(np.linalg.norm(b), 1e-300)
+
+
+def logStats(case):
+    path = os.path.join(case, "log.foamMultiRun")
+    stats = {"time": math.nan, "iters": [], "end": False, "fallback": False}
+    if not os.path.isfile(path):
+        return stats
+    for line in open(path):
+        line = line.strip()
+        if "Solving for p," in line:
+            m = re.search(r"No Iterations (\d+)", line)
+            if m:
+                stats["iters"].append(int(m.group(1)))
+        elif line.startswith("ExecutionTime"):
+            stats["time"] = float(line.split()[2])
+        elif line == "End":
+            stats["end"] = True
+        elif "falling back to" in line:
+            stats["fallback"] = True
+    return stats
+
+
+ref = os.path.join(meshDir, "cpuRef")
+pRef = internalField(ref, "p")
+URef = internalField(ref, "U")
+
+header = "%-16s %9s %8s %9s %9s %10s %10s  %s" % (
+    "variant", "time [s]", "p solves", "avg p it", "max p it",
+    "L2(p)", "L2(U)", "notes")
+print(header)
+print("-"*len(header))
+
+for name in names:
+    case = os.path.join(meshDir, name)
+    s = logStats(case)
+    it = s["iters"]
+    notes = []
+    if not s["end"]:
+        notes.append("INCOMPLETE")
+    if s["fallback"]:
+        notes.append("CPU fallback")
+    print("%-16s %9.2f %8d %9.1f %9d %10.3g %10.3g  %s" % (
+        name, s["time"], len(it),
+        sum(it)/len(it) if it else math.nan, max(it) if it else 0,
+        relL2(internalField(case, "p"), pRef),
+        relL2(internalField(case, "U"), URef),
+        ", ".join(notes)))
+EOF
+}
+
+
+for mesh in "${meshes[@]}"
+do
+    meshDir="$root/pitzDaily_$mesh"
+
+    makeBase "$mesh" "$meshDir/base"
+
+    # The reference is needed for the field differences
+    haveRef=""
+    for variant in "${variants[@]}"
+    do
+        [ "$variant" = cpuRef ] && haveRef=yes
+    done
+    [ -n "$haveRef" ] || runVariant "$meshDir" cpuRef
+
+    for variant in "${variants[@]}"
+    do
+        runVariant "$meshDir" "$variant"
+    done
+
+    echo
+    echo "pitzDaily_$mesh ($meshDir)"
+    summarise "$meshDir" "${variants[@]}" | tee "$meshDir/summary"
+    echo
+done
+
+
+#------------------------------------------------------------------------------

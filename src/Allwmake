@@ -88,5 +88,8 @@ wmake $targetType specieTransfer
 wmake $targetType atmosphericModels
 wmake $targetType waves
 
+# GPU (CUDA) linear solvers, skipped if nvcc is not available
+gpuLinearSolvers/Allwmake $targetType $*
+
 
 #------------------------------------------------------------------------------

@@ -1,0 +1,74 @@
+#!/bin/sh
+cd ${0%/*} || exit 1    # Run from this directory
+
+# Parse arguments for library compilation
+. $WM_PROJECT_DIR/wmake/scripts/AllwmakeParseArguments
+
+# Locate nvcc: CUDA_HOME, then /usr/local/cuda, then PATH
+NVCC="${CUDA_HOME:-/usr/local/cuda}/bin/nvcc"
+[ -x "$NVCC" ] || NVCC=$(command -v nvcc 2>/dev/null)
+
+if [ -z "$NVCC" ] || [ ! -x "$NVCC" ]
+then
+    echo "$PWD: nvcc not found, skipping the GPU linear solvers" \
+         "(set CUDA_HOME to enable)"
+    exit 0
+fi
+
+# GPU architecture, e.g. CUDA_ARCH=sm_120; default: the installed GPU
+CUDA_ARCH="${CUDA_ARCH:-native}"
+
+buildDir=$WM_PROJECT_DIR/platforms/$WM_OPTIONS/src/gpuLinearSolvers
+mkdir -p "$buildDir" "$FOAM_LIBBIN" || exit 1
+
+# glibc >= 2.41 declares rsqrt/rsqrtf noexcept, which conflicts with the CUDA
+# math_functions.h declarations. If nvcc cannot compile <cmath>, build a
+# symlinked shadow of the CUDA include tree containing a patched copy of
+# crt/math_functions.h and search it first. The CUDA installation is not
+# modified.
+cudaIncFlags=
+printf '#include <cmath>\n' > "$buildDir/cmathTest.cu"
+if ! "$NVCC" -std=c++17 -c "$buildDir/cmathTest.cu" \
+    -o "$buildDir/cmathTest.o" > "$buildDir/cmathTest.log" 2>&1
+then
+    if grep -q rsqrt "$buildDir/cmathTest.log"
+    then
+        cudaInc=$(dirname "$NVCC")/../targets/$(uname -m)-linux/include
+        [ -d "$cudaInc" ] || cudaInc=$(dirname "$NVCC")/../include
+        shadowInc=$buildDir/cudaInclude
+
+        echo "Patching CUDA rsqrt declarations for glibc in $shadowInc"
+        rm -rf "$shadowInc"
+        mkdir -p "$shadowInc"
+        cp -rs "$(cd "$cudaInc" && pwd -P)/." "$shadowInc/" || exit 1
+
+        mathH=$shadowInc/crt/math_functions.h
+        sed -E \
+            's/^(extern .*__device_builtin__ +(double|float) +rsqrtf?\((double|float) x\));/\1 noexcept(true);/' \
+            "$(readlink -f "$mathH")" > "$mathH.patched" \
+     && rm "$mathH" && mv "$mathH.patched" "$mathH" || exit 1
+
+        cudaIncFlags="-I$shadowInc"
+    else
+        cat "$buildDir/cmathTest.log"
+        echo "$PWD: nvcc cannot compile <cmath>"
+        exit 1
+    fi
+fi
+rm -f "$buildDir/cmathTest.cu" "$buildDir/cmathTest.o" "$buildDir/cmathTest.log"
+
+cudaSrc=cuda/gpuLduSystem.cu
+cudaLib=$FOAM_LIBBIN/libgpuLinearSolversCuda.so
+
+if [ ! -f "$cudaLib" ] \
+|| [ "$cudaSrc" -nt "$cudaLib" ] \
+|| [ cuda/gpuLduSystem.H -nt "$cudaLib" ]
+then
+    echo "nvcc $cudaSrc (arch $CUDA_ARCH) -> $cudaLib"
+    "$NVCC" -std=c++17 -O3 -arch="$CUDA_ARCH" --cudart static $cudaIncFlags \
+        -Xcompiler -fPIC,-Wall -shared "$cudaSrc" -o "$cudaLib" || exit 1
+fi
+
+wmake $targetType
+
+#------------------------------------------------------------------------------

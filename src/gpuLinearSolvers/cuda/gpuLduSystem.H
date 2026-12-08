@@ -1,0 +1,174 @@
+/*---------------------------------------------------------------------------*\
+  =========                 |
+  \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+   \\    /   O peration     | Website:  https://openfoam.org
+    \\  /    A nd           | Copyright (C) 2026 OpenFOAM Foundation
+     \\/     M anipulation  |
+-------------------------------------------------------------------------------
+License
+    This file is part of OpenFOAM.
+
+    OpenFOAM is free software: you can redistribute it and/or modify it
+    under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    OpenFOAM is distributed in the hope that it will be useful, but WITHOUT
+    ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+    FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+    for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with OpenFOAM.  If not, see <http://www.gnu.org/licenses/>.
+
+Namespace
+    gpuLinearSolvers
+
+Description
+    Plain C++ interface to the CUDA implementation of the GPU linear solvers.
+
+    This header is deliberately free of OpenFOAM and CUDA types so that it can
+    be included both by the nvcc-compiled CUDA library and the g++-compiled
+    OpenFOAM solver classes.
+
+    An LduSystem holds a CSR copy of an LDU matrix on the GPU. The sparsity
+    pattern is cached and only rebuilt when the LDU addressing changes.
+
+    Solution uses iterative refinement: the residual, normalisation factor and
+    convergence checks are evaluated in double precision on the GPU, while the
+    correction equation is solved with a Jacobi-preconditioned Krylov method
+    in full, mixed (single precision matrix) or single precision.
+
+    All errors are reported by throwing std::runtime_error.
+
+SourceFiles
+    gpuLduSystem.cu
+
+\*---------------------------------------------------------------------------*/
+
+#ifndef gpuLduSystem_H
+#define gpuLduSystem_H
+
+#include <string>
+
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+namespace gpuLinearSolvers
+{
+
+//- Krylov method used for the correction equation
+enum class Method
+{
+    PCG,
+    PBiCGStab
+};
+
+
+//- Precision of the correction (inner) solve. The residual, normalisation
+//  and convergence checks are always double precision.
+enum class Precision
+{
+    //- Double precision matrix and vectors
+    full,
+
+    //- Single precision matrix and preconditioner, double precision vectors:
+    //  reduces memory traffic while retaining double precision Krylov
+    //  convergence
+    mixed,
+
+    //- Single precision matrix and vectors
+    single
+};
+
+
+//- Solver controls
+struct Controls
+{
+    int maxIter;
+    int minIter;
+    double tolerance;
+    double relTol;
+
+    //- Relative L1 residual reduction requested from each inner solve
+    double innerRelTol;
+
+    //- Maximum number of iterative refinement (outer) steps
+    int maxRefinements;
+
+    //- Precision of the correction solve
+    Precision precision;
+};
+
+
+//- Solver result, residuals normalised as in OpenFOAM
+struct Result
+{
+    double initialResidual;
+    double finalResidual;
+    int nIterations;
+    int nRefinements;
+    bool converged;
+};
+
+
+/*---------------------------------------------------------------------------*\
+                         Class LduSystem Declaration
+\*---------------------------------------------------------------------------*/
+
+class LduSystem
+{
+    struct Impl;
+
+    Impl* impl_;
+
+
+public:
+
+    LduSystem();
+
+    LduSystem(const LduSystem&) = delete;
+
+    ~LduSystem();
+
+    void operator=(const LduSystem&) = delete;
+
+
+    //- Set the LDU addressing, rebuilding the CSR pattern only if changed
+    void setAddressing
+    (
+        const int nCells,
+        const int nFaces,
+        const int* lowerAddr,
+        const int* upperAddr
+    );
+
+    //- Upload the matrix coefficients. lower may be null if symmetric.
+    void setCoeffs
+    (
+        const double* diag,
+        const double* upper,
+        const double* lower
+    );
+
+    //- Solve A x = b. x holds the initial guess on entry.
+    Result solve
+    (
+        const Method method,
+        double* x,
+        const double* b,
+        const Controls& controls
+    );
+};
+
+
+//- Description of the active CUDA device
+std::string deviceDescription();
+
+
+} // End namespace gpuLinearSolvers
+
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+#endif
+
+// ************************************************************************* //

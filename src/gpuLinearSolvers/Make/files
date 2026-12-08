@@ -1,0 +1,5 @@
+gpuLduSolver/gpuLduSolver.C
+GPUPCG/GPUPCG.C
+GPUPBiCGStab/GPUPBiCGStab.C
+
+LIB = $(FOAM_LIBBIN)/libgpuLinearSolvers

@@ -133,12 +133,16 @@ void Foam::gpuLduSolver::readControls()
     {
         preconditioner_ = gpuLinearSolvers::Preconditioner::Chebyshev;
     }
+    else if (preconditioner == "AMG")
+    {
+        preconditioner_ = gpuLinearSolvers::Preconditioner::AMG;
+    }
     else
     {
         FatalIOErrorInFunction(controlDict_)
             << "Unknown gpuPreconditioner " << preconditioner
             << " for field " << fieldName_ << nl
-            << "Valid gpuPreconditioners are: (Jacobi Chebyshev)"
+            << "Valid gpuPreconditioners are: (Jacobi Chebyshev AMG)"
             << exit(FatalIOError);
     }
 
@@ -159,6 +163,31 @@ void Foam::gpuLduSolver::readControls()
         FatalIOErrorInFunction(controlDict_)
             << "Invalid Chebyshev controls for field " << fieldName_ << nl
             << "chebyshevDegree must be >= 1 and chebyshevRatio > 1"
+            << exit(FatalIOError);
+    }
+
+    amgSmootherDegree_ =
+        controlDict_.lookupOrDefault<label>("amgSmootherDegree", 2);
+    amgSmootherRatio_ =
+        controlDict_.lookupOrDefault<scalar>("amgSmootherRatio", 10);
+    amgCoarsestSize_ =
+        controlDict_.lookupOrDefault<label>("amgCoarsestSize", 64);
+    amgPairPasses_ =
+        controlDict_.lookupOrDefault<label>("amgPairPasses", 2);
+
+    if
+    (
+        amgSmootherDegree_ < 1
+     || amgSmootherRatio_ <= 1
+     || amgCoarsestSize_ < 1
+     || amgCoarsestSize_ > 1024
+     || amgPairPasses_ < 1
+    )
+    {
+        FatalIOErrorInFunction(controlDict_)
+            << "Invalid AMG controls for field " << fieldName_ << nl
+            << "amgSmootherDegree must be >= 1, amgSmootherRatio > 1,"
+            << " 1 <= amgCoarsestSize <= 1024 and amgPairPasses >= 1"
             << exit(FatalIOError);
     }
 }
@@ -205,16 +234,20 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
     controls.preconditioner = preconditioner_;
     controls.chebyshevDegree = chebyshevDegree_;
     controls.chebyshevRatio = chebyshevRatio_;
+    controls.amgSmootherDegree = amgSmootherDegree_;
+    controls.amgSmootherRatio = amgSmootherRatio_;
+    controls.amgCoarsestSize = amgCoarsestSize_;
+    controls.amgPairPasses = amgPairPasses_;
 
     if
     (
-        preconditioner_ == gpuLinearSolvers::Preconditioner::Chebyshev
+        preconditioner_ != gpuLinearSolvers::Preconditioner::Jacobi
      && method != gpuLinearSolvers::Method::PCG
     )
     {
         FatalIOErrorInFunction(controlDict_)
-            << "gpuPreconditioner Chebyshev is only supported by GPUPCG"
-            << " (field " << fieldName_ << ")"
+            << "gpuPreconditioner Chebyshev and AMG are only supported by"
+            << " GPUPCG (field " << fieldName_ << ")"
             << exit(FatalIOError);
     }
 
@@ -336,7 +369,11 @@ Foam::gpuLduSolver::gpuLduSolver
     maxRefinements_(50),
     preconditioner_(gpuLinearSolvers::Preconditioner::Jacobi),
     chebyshevDegree_(4),
-    chebyshevRatio_(30)
+    chebyshevRatio_(30),
+    amgSmootherDegree_(2),
+    amgSmootherRatio_(10),
+    amgCoarsestSize_(64),
+    amgPairPasses_(2)
 {
     // The base-class constructor cannot dispatch to this readControls
     readControls();

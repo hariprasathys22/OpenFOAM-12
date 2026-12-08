@@ -36,9 +36,9 @@ Description
 
     Solution uses iterative refinement: the residual, normalisation factor and
     convergence checks are evaluated in double precision on the GPU, while the
-    correction equation is solved with a Jacobi- or Chebyshev-preconditioned
-    Krylov method in full, mixed (single precision matrix) or single
-    precision.
+    correction equation is solved with a Jacobi-, Chebyshev- or
+    AMG-preconditioned Krylov method in full, mixed (single precision matrix)
+    or single precision.
 
     All errors are reported by throwing std::runtime_error.
 
@@ -93,7 +93,14 @@ enum class Preconditioner
     //  lambdaMax the Gershgorin bound. Symmetric positive definite matrices
     //  (PCG) only. Each application costs chebyshevDegree - 1 matrix-vector
     //  products.
-    Chebyshev
+    Chebyshev,
+
+    //- Aggregation AMG V-cycle: pairwise aggregation (as OpenFOAM's
+    //  pairGAMGAgglomeration, built once per addressing), Galerkin coarse
+    //  matrices updated on the GPU for every matrix, Chebyshev smoothing and
+    //  a dense direct solve on the coarsest level. Symmetric positive
+    //  definite matrices (PCG) only.
+    AMG
 };
 
 
@@ -123,6 +130,19 @@ struct Controls
     //- Ratio of the largest to the smallest eigenvalue targeted by the
     //  Chebyshev polynomial (> 1)
     double chebyshevRatio;
+
+    //- Degree of the AMG Chebyshev smoother (>= 1)
+    int amgSmootherDegree;
+
+    //- Eigenvalue ratio of the AMG Chebyshev smoother interval (> 1)
+    double amgSmootherRatio;
+
+    //- Maximum number of cells of the coarsest AMG level, which is inverted
+    //  densely on the host for every matrix (1 .. 1024)
+    int amgCoarsestSize;
+
+    //- Number of pairwise aggregation passes per AMG level
+    int amgPairPasses;
 };
 
 

@@ -30,6 +30,7 @@ License
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -902,6 +903,143 @@ __global__ void bicgFullStepKernel
 }
 
 
+// * * * * * * * * * * * * * * * * AMG kernels * * * * * * * * * * * * * * * //
+
+//- out_i = sum_{k = ptr_i}^{ptr_(i+1) - 1} in_(idx_k)
+//  Used for the Galerkin coarse matrices and the restriction
+template<class T>
+__global__ void gatherSumKernel
+(
+    const int n,
+    const int* __restrict__ ptr,
+    const int* __restrict__ idx,
+    const T* __restrict__ in,
+    T* __restrict__ out
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        T sum = 0;
+        for (int k = ptr[i]; k < ptr[i + 1]; k++)
+        {
+            sum += in[idx[k]];
+        }
+        out[i] = sum;
+    }
+}
+
+
+//- Inverse diagonal of a CSR matrix
+__global__ void csrInvDiagKernel
+(
+    const int n,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const double* __restrict__ vals,
+    double* __restrict__ invD
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        double d = 0;
+        for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+        {
+            if (col[k] == i) d = vals[k];
+        }
+        invD[i] = d != 0 ? 1.0/d : 1.0;
+    }
+}
+
+
+//- r = b - A x
+template<class TA, class TV>
+__global__ void residualVecKernel
+(
+    const int n,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const TA* __restrict__ vals,
+    const TV* __restrict__ diagCorr,
+    const TV* __restrict__ x,
+    const TV* __restrict__ b,
+    TV* __restrict__ r
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        TV Ax = diagCorr ? diagCorr[i]*x[i] : TV(0);
+        for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+        {
+            Ax += static_cast<TV>(vals[k])*x[col[k]];
+        }
+        r[i] = b[i] - Ax;
+    }
+}
+
+
+//- x_i += xc_(agg_i): piecewise constant prolongation
+template<class T>
+__global__ void prolongAddKernel
+(
+    const int n,
+    const int* __restrict__ agg,
+    const T* __restrict__ xc,
+    T* __restrict__ x
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        x[i] += xc[agg[i]];
+    }
+}
+
+
+//- First Chebyshev step from the iterate x with residual r:
+//  d = D^-1 r/theta, z = x + d. z may be x.
+template<class TA, class TV>
+__global__ void chebyshevInitFromKernel
+(
+    const int n,
+    const TA* __restrict__ invD,
+    const TV* __restrict__ r,
+    const TV invTheta,
+    const TV* x,
+    TV* __restrict__ d,
+    TV* z
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        const TV di = static_cast<TV>(invD[i])*r[i]*invTheta;
+        d[i] = di;
+        z[i] = x[i] + di;
+    }
+}
+
+
+//- x = Ainv b with the dense row-major n x n matrix Ainv
+template<class TA, class TV>
+__global__ void denseMatVecKernel
+(
+    const int n,
+    const TA* __restrict__ Ainv,
+    const TV* __restrict__ b,
+    TV* __restrict__ x
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        const TA* row = Ainv + static_cast<std::size_t>(i)*n;
+        TV sum = 0;
+        for (int j = 0; j < n; j++)
+        {
+            sum += static_cast<TV>(row[j])*b[j];
+        }
+        x[i] = sum;
+    }
+}
+
+
 // * * * * * * * * * * * * * * * * Workspace * * * * * * * * * * * * * * * * //
 
 template<class T>
@@ -966,6 +1104,311 @@ struct ChebyshevCoeffs
 };
 
 
+//- Matrix of one level as seen by the kernels
+template<class TA, class TV>
+struct MatrixView
+{
+    int n;
+    const int* rowPtr;
+    const int* col;
+    const TA* vals;
+    const TA* invD;
+
+    //- Diagonal correction of a single precision matrix applied with double
+    //  precision vectors, otherwise null
+    const TV* diagCorr;
+};
+
+
+//- Host CSR matrix pattern with off-diagonal connection weights, used to
+//  build the AMG hierarchy
+struct HostCsr
+{
+    int n = 0;
+    std::vector<int> rowPtr, col;
+
+    //- Connection weights; diagonal entries are not used
+    std::vector<double> w;
+};
+
+
+//- Pairwise aggregation as OpenFOAM's pairGAMGAgglomeration: each cell is
+//  paired with its unaggregated neighbour with the largest weight. Cells
+//  without one join the aggregate of their neighbour with the largest weight,
+//  or are left as singletons. Returns the number of aggregates.
+int pairAggregate(const HostCsr& A, std::vector<int>& agg)
+{
+    agg.assign(A.n, -1);
+    int nc = 0;
+
+    for (int i = 0; i < A.n; i++)
+    {
+        if (agg[i] >= 0) continue;
+
+        int freeNbr = -1;
+        double freeW = -1;
+        int nbrAgg = -1;
+        double nbrW = -1;
+
+        for (int k = A.rowPtr[i]; k < A.rowPtr[i + 1]; k++)
+        {
+            const int j = A.col[k];
+            if (j == i) continue;
+
+            if (agg[j] < 0)
+            {
+                if (A.w[k] > freeW)
+                {
+                    freeW = A.w[k];
+                    freeNbr = j;
+                }
+            }
+            else if (A.w[k] > nbrW)
+            {
+                nbrW = A.w[k];
+                nbrAgg = agg[j];
+            }
+        }
+
+        if (freeNbr >= 0)
+        {
+            agg[i] = agg[freeNbr] = nc++;
+        }
+        else if (nbrAgg >= 0)
+        {
+            agg[i] = nbrAgg;
+        }
+        else
+        {
+            agg[i] = nc++;
+        }
+    }
+
+    return nc;
+}
+
+
+//- Coarse matrix pattern and connection weights of A for the aggregation agg
+//  into nc aggregates, the Galerkin map (coarse entry p is the sum of the fine
+//  entries galIdx[galPtr[p] .. galPtr[p + 1] - 1]) and the aggregate members
+//  (aggCells[aggPtr[I] .. aggPtr[I + 1] - 1])
+void coarsen
+(
+    const HostCsr& A,
+    const std::vector<int>& agg,
+    const int nc,
+    HostCsr& C,
+    std::vector<int>& galPtr,
+    std::vector<int>& galIdx,
+    std::vector<int>& aggPtr,
+    std::vector<int>& aggCells
+)
+{
+    aggPtr.assign(nc + 1, 0);
+    for (int i = 0; i < A.n; i++) aggPtr[agg[i] + 1]++;
+    for (int I = 0; I < nc; I++) aggPtr[I + 1] += aggPtr[I];
+
+    aggCells.resize(A.n);
+    {
+        std::vector<int> fill(aggPtr.begin(), aggPtr.end() - 1);
+        for (int i = 0; i < A.n; i++) aggCells[fill[agg[i]]++] = i;
+    }
+
+    C.n = nc;
+    C.rowPtr.assign(nc + 1, 0);
+    C.col.clear();
+    C.w.clear();
+
+    galPtr.assign(1, 0);
+    galIdx.clear();
+    galIdx.reserve(A.col.size());
+
+    std::vector<int> mark(nc, -1);
+    std::vector<int> pos(nc, 0);
+    std::vector<int> cols;
+    std::vector<int> count;
+
+    for (int I = 0; I < nc; I++)
+    {
+        cols.clear();
+
+        for (int m = aggPtr[I]; m < aggPtr[I + 1]; m++)
+        {
+            const int i = aggCells[m];
+            for (int k = A.rowPtr[i]; k < A.rowPtr[i + 1]; k++)
+            {
+                const int J = agg[A.col[k]];
+                if (mark[J] != I)
+                {
+                    mark[J] = I;
+                    cols.push_back(J);
+                }
+            }
+        }
+
+        std::sort(cols.begin(), cols.end());
+
+        const int start = static_cast<int>(C.col.size());
+        const int nRow = static_cast<int>(cols.size());
+
+        for (int c = 0; c < nRow; c++)
+        {
+            pos[cols[c]] = start + c;
+            C.col.push_back(cols[c]);
+            C.w.push_back(0);
+        }
+        C.rowPtr[I + 1] = start + nRow;
+
+        // Counting sort of the fine entries of this coarse row by entry
+        count.assign(nRow + 1, 0);
+        for (int m = aggPtr[I]; m < aggPtr[I + 1]; m++)
+        {
+            const int i = aggCells[m];
+            for (int k = A.rowPtr[i]; k < A.rowPtr[i + 1]; k++)
+            {
+                count[pos[agg[A.col[k]]] - start + 1]++;
+            }
+        }
+        for (int c = 0; c < nRow; c++) count[c + 1] += count[c];
+
+        const int base = static_cast<int>(galIdx.size());
+        galIdx.resize(base + count[nRow]);
+
+        for (int m = aggPtr[I]; m < aggPtr[I + 1]; m++)
+        {
+            const int i = aggCells[m];
+            for (int k = A.rowPtr[i]; k < A.rowPtr[i + 1]; k++)
+            {
+                const int p = pos[agg[A.col[k]]];
+                galIdx[base + count[p - start]++] = k;
+                if (A.col[k] != i) C.w[p] += A.w[k];
+            }
+        }
+
+        // count[c] is now the end of entry c
+        for (int c = 0; c < nRow; c++) galPtr.push_back(base + count[c]);
+    }
+}
+
+
+//- Invert the dense row-major n x n matrix a by Gauss-Jordan elimination with
+//  partial pivoting. Columns with negligible pivots (singular matrices) are
+//  skipped, leaving zeros in the corresponding rows of the inverse.
+std::vector<double> invertDense(const int n, const std::vector<double>& a)
+{
+    const int w = 2*n;
+    std::vector<double> m(static_cast<std::size_t>(n)*w, 0);
+
+    double scale = 0;
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            m[i*w + j] = a[i*n + j];
+            scale = std::max(scale, std::abs(a[i*n + j]));
+        }
+        m[i*w + n + i] = 1;
+    }
+
+    std::vector<bool> singular(n, false);
+
+    for (int c = 0; c < n; c++)
+    {
+        int p = c;
+        for (int r = c + 1; r < n; r++)
+        {
+            if (std::abs(m[r*w + c]) > std::abs(m[p*w + c])) p = r;
+        }
+
+        if (!(std::abs(m[p*w + c]) > 1e-13*scale))
+        {
+            singular[c] = true;
+            continue;
+        }
+
+        if (p != c)
+        {
+            for (int j = 0; j < w; j++) std::swap(m[p*w + j], m[c*w + j]);
+        }
+
+        const double invPivot = 1/m[c*w + c];
+        for (int j = 0; j < w; j++) m[c*w + j] *= invPivot;
+
+        for (int r = 0; r < n; r++)
+        {
+            const double f = m[r*w + c];
+            if (r == c || f == 0) continue;
+            for (int j = 0; j < w; j++) m[r*w + j] -= f*m[c*w + j];
+        }
+    }
+
+    std::vector<double> inv(static_cast<std::size_t>(n)*n);
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            inv[i*n + j] = singular[i] ? 0 : m[i*w + n + j];
+        }
+    }
+
+    return inv;
+}
+
+
+//- Work vectors of one AMG level
+template<class T>
+struct AmgVectors
+{
+    // Right-hand side, solution, residual and Chebyshev work space
+    DeviceArray<T> b, x, r, t, d;
+
+    void resize(const int n)
+    {
+        b.resize(n);
+        x.resize(n);
+        r.resize(n);
+        t.resize(n);
+        d.resize(n);
+    }
+};
+
+
+//- One level of the AMG hierarchy. The matrix of level 0 is the system
+//  matrix, so only the coarse levels store their matrices.
+struct AmgLevel
+{
+    int n = 0;
+    int nnz = 0;
+
+    // Coarse level matrix
+    DeviceArray<int> rowPtr, col;
+    DeviceArray<double> vals64, invD64, diagCorr;
+    DeviceArray<float> vals32, invD32;
+
+    // Galerkin map from the coefficients of the next finer level
+    DeviceArray<int> galPtr, galIdx;
+
+    // Aggregation into the next coarser level
+    DeviceArray<int> agg, aggPtr, aggCells;
+
+    // Chebyshev smoother
+    ChebyshevCoeffs smoother;
+
+    AmgVectors<float> vec32;
+    AmgVectors<double> vec64;
+
+    AmgVectors<float>& vec(float*)
+    {
+        return vec32;
+    }
+
+    AmgVectors<double>& vec(double*)
+    {
+        return vec64;
+    }
+};
+
+
 int deviceSMCount()
 {
     int device = 0;
@@ -1013,6 +1456,23 @@ struct LduSystem::Impl
 
     // Chebyshev preconditioner coefficients, degree 0 for Jacobi
     ChebyshevCoeffs chebyshev;
+
+    // Preconditioner of the current solve
+    Preconditioner preconditioner = Preconditioner::Jacobi;
+
+    // AMG hierarchy: pattern built once per addressing with the controls
+    // amgBuiltFor = {coarsestSize, pairPasses}; coefficients updated once per
+    // set of matrix coefficients and smoother controls
+    std::vector<std::unique_ptr<AmgLevel>> amg;
+    bool amgBuilt = false;
+    std::pair<int, int> amgBuiltFor;
+    bool amgValuesValid = false;
+    std::pair<int, double> amgValuesFor;
+
+    // Dense inverse of the coarsest matrix, if it is the direct solver
+    bool amgDense = false;
+    DeviceArray<double> amgDense64;
+    DeviceArray<float> amgDense32;
 
     Workspace<float> work32;
     Workspace<double> work64;
@@ -1131,6 +1591,9 @@ struct LduSystem::Impl
         invD32.clear();
         coeffs32Valid = false;
         lambdaMax = -1;
+        amg.clear();
+        amgBuilt = false;
+        amgValuesValid = false;
 
         x.resize(n);
         b.resize(n);
@@ -1226,44 +1689,410 @@ struct LduSystem::Impl
     }
 
 
-    //- z = M^-1 r with the Chebyshev preconditioner, rzAcc += r.z.
-    //  Uses w.y and w.t as work space.
+    //- Matrix of AMG level l (0: the system matrix)
     template<class TA, class TV>
-    void applyChebyshev
+    MatrixView<TA, TV> levelView(const int l)
+    {
+        const bool corr =
+            std::is_same<TA, float>::value && std::is_same<TV, double>::value;
+
+        MatrixView<TA, TV> m;
+
+        if (l == 0)
+        {
+            m.n = nCells;
+            m.rowPtr = rowPtr.get();
+            m.col = col.get();
+            m.vals = vals(static_cast<TA*>(nullptr));
+            m.invD = invD(static_cast<TA*>(nullptr));
+            m.diagCorr = diagCorrection<TA, TV>();
+        }
+        else
+        {
+            AmgLevel& L = *amg[l];
+            m.n = L.n;
+            m.rowPtr = L.rowPtr.get();
+            m.col = L.col.get();
+            m.vals = levelVals(L, static_cast<TA*>(nullptr));
+            m.invD = levelInvD(L, static_cast<TA*>(nullptr));
+            m.diagCorr =
+                corr ? reinterpret_cast<const TV*>(L.diagCorr.get()) : nullptr;
+        }
+
+        return m;
+    }
+
+    static const float* levelVals(AmgLevel& L, float*)
+    {
+        return L.vals32.get();
+    }
+
+    static const double* levelVals(AmgLevel& L, double*)
+    {
+        return L.vals64.get();
+    }
+
+    static const float* levelInvD(AmgLevel& L, float*)
+    {
+        return L.invD32.get();
+    }
+
+    static const double* levelInvD(AmgLevel& L, double*)
+    {
+        return L.invD64.get();
+    }
+
+    const float* denseInverse(float*)
+    {
+        return amgDense32.get();
+    }
+
+    const double* denseInverse(double*)
+    {
+        return amgDense64.get();
+    }
+
+
+    //- Chebyshev iteration for M x = b with coefficients c, using t and d as
+    //  work space (x and t alternate as the iterate):
+    //  - r null: from x = 0, and if rzAcc is not null rzAcc += b.x
+    //  - r = b - M x: from the current x
+    template<class TA, class TV>
+    void chebyshevIterate
     (
-        const TA* A,
-        const TA* iD,
-        const TV* dC,
+        const MatrixView<TA, TV>& M,
+        const ChebyshevCoeffs& c,
+        const TV* b,
         const TV* r,
-        Workspace<TV>& w,
+        TV* x,
+        TV* t,
+        TV* d,
         double* rzAcc
     )
     {
-        const int n = nCells;
-        const int g = grid(n);
-        const int k = chebyshev.degree;
+        const int g = grid(M.n);
+        const int k = c.degree;
 
-        // Alternate the iterate between z and t so that it ends in z
-        TV* buf[2] = {w.z.get(), w.t.get()};
+        // Choose the first iterate buffer so that the last one is x
+        TV* buf[2] = {x, t};
         int cur = (k - 1) % 2;
 
-        chebyshevInitKernel<TA, TV><<<g, blockSize>>>
-        (
-            n, iD, r, static_cast<TV>(chebyshev.invTheta),
-            w.y.get(), buf[cur], k == 1 ? rzAcc : nullptr
-        );
+        if (r)
+        {
+            rzAcc = nullptr;
+
+            chebyshevInitFromKernel<TA, TV><<<g, blockSize>>>
+            (
+                M.n, M.invD, r, static_cast<TV>(c.invTheta),
+                x, d, buf[cur]
+            );
+        }
+        else
+        {
+            chebyshevInitKernel<TA, TV><<<g, blockSize>>>
+            (
+                M.n, M.invD, b, static_cast<TV>(c.invTheta),
+                d, buf[cur], k == 1 ? rzAcc : nullptr
+            );
+        }
 
         for (int j = 1; j < k; j++)
         {
             chebyshevStepKernel<TA, TV><<<g, blockSize>>>
             (
-                n, rowPtr.get(), col.get(), A, dC, iD, r,
-                buf[cur], buf[1 - cur], w.y.get(),
-                static_cast<TV>(chebyshev.c1[j]),
-                static_cast<TV>(chebyshev.c2[j]),
+                M.n, M.rowPtr, M.col, M.vals, M.diagCorr, M.invD, b,
+                buf[cur], buf[1 - cur], d,
+                static_cast<TV>(c.c1[j]),
+                static_cast<TV>(c.c2[j]),
                 j == k - 1 ? rzAcc : nullptr
             );
             cur = 1 - cur;
+        }
+    }
+
+
+    //- Build the AMG hierarchy pattern from the current coefficients:
+    //  levels of pairPasses pairwise aggregations each until the coarsest
+    //  level has at most coarsestSize cells
+    void buildAmg(const int coarsestSize, const int pairPasses)
+    {
+        amg.clear();
+        amgValuesValid = false;
+
+        // Fine level pattern and weights |a_ij|
+        HostCsr fine;
+        fine.n = nCells;
+        fine.rowPtr.resize(nCells + 1);
+        fine.col.resize(nnz);
+        fine.w.resize(nnz);
+        rowPtr.download(fine.rowPtr.data(), nCells + 1);
+        col.download(fine.col.data(), nnz);
+        vals64.download(fine.w.data(), nnz);
+        for (double& w : fine.w) w = std::abs(w);
+
+        amg.emplace_back(new AmgLevel());
+        amg[0]->n = nCells;
+        amg[0]->nnz = nnz;
+
+        constexpr int maxLevels = 50;
+
+        HostCsr cur(std::move(fine));
+        std::vector<int> galPtr, galIdx, aggPtr, aggCells;
+
+        while
+        (
+            cur.n > coarsestSize
+         && static_cast<int>(amg.size()) < maxLevels
+        )
+        {
+            // Compose pairPasses pairwise aggregations
+            std::vector<int> agg(cur.n);
+            for (int i = 0; i < cur.n; i++) agg[i] = i;
+            int nc = cur.n;
+
+            HostCsr passMatrix;
+            const HostCsr* P = &cur;
+
+            for (int pass = 0; pass < pairPasses && nc > coarsestSize; pass++)
+            {
+                std::vector<int> passAgg;
+                const int ncPass = pairAggregate(*P, passAgg);
+
+                for (int& a : agg) a = passAgg[a];
+                nc = ncPass;
+
+                if (pass < pairPasses - 1)
+                {
+                    HostCsr next;
+                    coarsen(*P, passAgg, ncPass, next, galPtr, galIdx, aggPtr, aggCells);
+                    passMatrix = std::move(next);
+                    P = &passMatrix;
+                }
+            }
+
+            // Stop if the aggregation no longer coarsens
+            if (nc > 0.8*cur.n) break;
+
+            HostCsr coarse;
+            coarsen(cur, agg, nc, coarse, galPtr, galIdx, aggPtr, aggCells);
+
+            AmgLevel& F = *amg.back();
+            F.agg.upload(agg.data(), agg.size());
+            F.aggPtr.upload(aggPtr.data(), aggPtr.size());
+            F.aggCells.upload(aggCells.data(), aggCells.size());
+
+            amg.emplace_back(new AmgLevel());
+            AmgLevel& C = *amg.back();
+            C.n = coarse.n;
+            C.nnz = static_cast<int>(coarse.col.size());
+            C.rowPtr.upload(coarse.rowPtr.data(), coarse.rowPtr.size());
+            C.col.upload(coarse.col.data(), coarse.col.size());
+            C.galPtr.upload(galPtr.data(), galPtr.size());
+            C.galIdx.upload(galIdx.data(), galIdx.size());
+            C.vals64.resize(C.nnz);
+            C.invD64.resize(C.n);
+            C.diagCorr.resize(C.n);
+            C.vals32.resize(C.nnz);
+            C.invD32.resize(C.n);
+
+            cur = std::move(coarse);
+        }
+
+        amgDense = amg.back()->n <= coarsestSize;
+        amgBuilt = true;
+        amgBuiltFor = std::make_pair(coarsestSize, pairPasses);
+    }
+
+
+    //- Update the AMG coarse matrices, smoothers and coarsest level inverse
+    //  for the current coefficients
+    void updateAmg(const int smootherDegree, const double smootherRatio)
+    {
+        const int nLevels = static_cast<int>(amg.size());
+
+        for (int l = 1; l < nLevels; l++)
+        {
+            AmgLevel& C = *amg[l];
+            const double* fineVals =
+                l == 1 ? vals64.get() : amg[l - 1]->vals64.get();
+
+            gatherSumKernel<double><<<grid(C.nnz), blockSize>>>
+            (
+                C.nnz, C.galPtr.get(), C.galIdx.get(), fineVals,
+                C.vals64.get()
+            );
+
+            csrInvDiagKernel<<<grid(C.n), blockSize>>>
+            (
+                C.n, C.rowPtr.get(), C.col.get(), C.vals64.get(),
+                C.invD64.get()
+            );
+
+            toSingleKernel<<<grid(C.n), blockSize>>>
+            (
+                C.n, C.rowPtr.get(), C.col.get(), C.vals64.get(),
+                C.vals32.get(), C.invD32.get(), C.diagCorr.get()
+            );
+        }
+        GPU_CHECK_LAUNCH();
+
+        // Gershgorin bounds of all levels with a single download
+        maxBits.resize(nLevels);
+        maxBits.zero();
+
+        for (int l = 0; l < nLevels; l++)
+        {
+            const int n = l == 0 ? nCells : amg[l]->n;
+            gershgorinKernel<<<grid(n), blockSize>>>
+            (
+                n,
+                l == 0 ? rowPtr.get() : amg[l]->rowPtr.get(),
+                l == 0 ? col.get() : amg[l]->col.get(),
+                l == 0 ? vals64.get() : amg[l]->vals64.get(),
+                maxBits.get() + l
+            );
+        }
+        GPU_CHECK_LAUNCH();
+
+        std::vector<unsigned long long> bits(nLevels);
+        maxBits.download(bits.data(), nLevels);
+
+        for (int l = 0; l < nLevels; l++)
+        {
+            double lambda = 0;
+            std::memcpy(&lambda, &bits[l], sizeof(double));
+
+            // Fall back to Jacobi-like smoothing with an invalid bound
+            if (!(lambda > 0) || !std::isfinite(lambda)) lambda = 2;
+
+            amg[l]->smoother.set(smootherDegree, lambda/smootherRatio, lambda);
+        }
+
+        if (amgDense)
+        {
+            AmgLevel& C = *amg.back();
+
+            std::vector<int> rp(C.n + 1), cl(C.nnz);
+            std::vector<double> v(C.nnz);
+
+            if (nLevels == 1)
+            {
+                rowPtr.download(rp.data(), C.n + 1);
+                col.download(cl.data(), C.nnz);
+                vals64.download(v.data(), C.nnz);
+            }
+            else
+            {
+                C.rowPtr.download(rp.data(), C.n + 1);
+                C.col.download(cl.data(), C.nnz);
+                C.vals64.download(v.data(), C.nnz);
+            }
+
+            std::vector<double> dense(static_cast<std::size_t>(C.n)*C.n, 0);
+            for (int i = 0; i < C.n; i++)
+            {
+                for (int k = rp[i]; k < rp[i + 1]; k++)
+                {
+                    dense[static_cast<std::size_t>(i)*C.n + cl[k]] = v[k];
+                }
+            }
+
+            const std::vector<double> inv = invertDense(C.n, dense);
+            const std::vector<float> inv32(inv.begin(), inv.end());
+
+            amgDense64.upload(inv.data(), inv.size());
+            amgDense32.upload(inv32.data(), inv32.size());
+        }
+
+        amgValuesValid = true;
+        amgValuesFor = std::make_pair(smootherDegree, smootherRatio);
+    }
+
+
+    //- x = M^-1 b by the AMG V-cycle from level l
+    template<class TA, class TV>
+    void vCycle(const int l, const TV* b, TV* x)
+    {
+        AmgLevel& L = *amg[l];
+        const MatrixView<TA, TV> M = levelView<TA, TV>(l);
+        const int g = grid(M.n);
+        const bool coarsest = l == static_cast<int>(amg.size()) - 1;
+
+        if (coarsest && amgDense)
+        {
+            denseMatVecKernel<TA, TV><<<g, blockSize>>>
+            (
+                M.n, denseInverse(static_cast<TA*>(nullptr)), b, x
+            );
+            return;
+        }
+
+        AmgVectors<TV>& v = L.vec(static_cast<TV*>(nullptr));
+        v.resize(M.n);
+
+        // Pre-smoothing from x = 0
+        chebyshevIterate<TA, TV>
+        (
+            M, L.smoother, b, nullptr, x, v.t.get(), v.d.get(), nullptr
+        );
+
+        if (coarsest) return;
+
+        // Coarse grid correction
+        residualVecKernel<TA, TV><<<g, blockSize>>>
+        (
+            M.n, M.rowPtr, M.col, M.vals, M.diagCorr, x, b, v.r.get()
+        );
+
+        AmgLevel& C = *amg[l + 1];
+        AmgVectors<TV>& vc = C.vec(static_cast<TV*>(nullptr));
+        vc.resize(C.n);
+
+        gatherSumKernel<TV><<<grid(C.n), blockSize>>>
+        (
+            C.n, L.aggPtr.get(), L.aggCells.get(), v.r.get(), vc.b.get()
+        );
+
+        vCycle<TA, TV>(l + 1, vc.b.get(), vc.x.get());
+
+        prolongAddKernel<TV><<<g, blockSize>>>
+        (
+            M.n, L.agg.get(), vc.x.get(), x
+        );
+
+        // Post-smoothing
+        residualVecKernel<TA, TV><<<g, blockSize>>>
+        (
+            M.n, M.rowPtr, M.col, M.vals, M.diagCorr, x, b, v.r.get()
+        );
+
+        chebyshevIterate<TA, TV>
+        (
+            M, L.smoother, b, v.r.get(), x, v.t.get(), v.d.get(), nullptr
+        );
+    }
+
+
+    //- z = M^-1 r with the Chebyshev or AMG preconditioner, rzAcc += r.z
+    template<class TA, class TV>
+    void precondition(const TV* r, Workspace<TV>& w, double* rzAcc)
+    {
+        if (preconditioner == Preconditioner::Chebyshev)
+        {
+            chebyshevIterate<TA, TV>
+            (
+                levelView<TA, TV>(0), chebyshev, r, nullptr,
+                w.z.get(), w.t.get(), w.y.get(), rzAcc
+            );
+        }
+        else
+        {
+            vCycle<TA, TV>(0, r, w.z.get());
+
+            dotKernel<TV><<<grid(nCells), blockSize>>>
+            (
+                nCells, r, w.z.get(), rzAcc
+            );
         }
     }
 
@@ -1291,7 +2120,7 @@ struct LduSystem::Impl
         const int g = grid(n);
 
         Workspace<TV>& w = work(static_cast<TV*>(nullptr));
-        w.resize(n, method, chebyshev.degree > 0);
+        w.resize(n, method, preconditioner == Preconditioner::Chebyshev);
 
         const TA* A = vals(static_cast<TA*>(nullptr));
         const TA* iD = invD(static_cast<TA*>(nullptr));
@@ -1316,9 +2145,9 @@ struct LduSystem::Impl
 
         if (method == Method::PCG)
         {
-            if (chebyshev.degree > 0)
+            if (preconditioner != Preconditioner::Jacobi)
             {
-                applyChebyshev<TA, TV>(A, iD, dC, w.rr.get(), w, &sp->rzNew);
+                precondition<TA, TV>(w.rr.get(), w, &sp->rzNew);
 
                 GPU_CHECK
                 (
@@ -1363,19 +2192,18 @@ struct LduSystem::Impl
                     w.p.get(), w.v.get(), w.p.get(), &sp->pq
                 );
 
+                const bool jacobi = preconditioner == Preconditioner::Jacobi;
+
                 pcgUpdateKernel<TA, TV><<<g, blockSize>>>
                 (
-                    n, chebyshev.degree > 0 ? nullptr : iD,
+                    n, jacobi ? iD : nullptr,
                     w.p.get(), w.v.get(),
                     w.e.get(), w.rr.get(), w.z.get(), sp
                 );
 
-                if (chebyshev.degree > 0)
+                if (!jacobi)
                 {
-                    applyChebyshev<TA, TV>
-                    (
-                        A, iD, dC, w.rr.get(), w, &sp->rzNew
-                    );
+                    precondition<TA, TV>(w.rr.get(), w, &sp->rzNew);
                 }
 
                 pcgDirectionKernel<TV><<<g, blockSize>>>
@@ -1564,6 +2392,7 @@ void LduSystem::setCoeffs
 
     d.coeffs32Valid = false;
     d.lambdaMax = -1;
+    d.amgValuesValid = false;
 }
 
 
@@ -1587,17 +2416,17 @@ Result LduSystem::solve
 
     if (n == 0) return res;
 
+    if (c.preconditioner != Preconditioner::Jacobi && method != Method::PCG)
+    {
+        throw std::runtime_error
+        (
+            "Chebyshev and AMG preconditioning require a symmetric matrix"
+            " and the PCG method"
+        );
+    }
+
     if (c.preconditioner == Preconditioner::Chebyshev)
     {
-        if (method != Method::PCG)
-        {
-            throw std::runtime_error
-            (
-                "Chebyshev preconditioning requires a symmetric matrix"
-                " and the PCG method"
-            );
-        }
-
         if (c.chebyshevDegree < 1 || !(c.chebyshevRatio > 1))
         {
             throw std::runtime_error
@@ -1608,8 +2437,30 @@ Result LduSystem::solve
         }
     }
 
+    if (c.preconditioner == Preconditioner::AMG)
+    {
+        if
+        (
+            c.amgSmootherDegree < 1
+         || !(c.amgSmootherRatio > 1)
+         || c.amgCoarsestSize < 1
+         || c.amgCoarsestSize > 1024
+         || c.amgPairPasses < 1
+        )
+        {
+            throw std::runtime_error
+            (
+                "AMG preconditioning requires amgSmootherDegree >= 1,"
+                " amgSmootherRatio > 1, 1 <= amgCoarsestSize <= 1024 and"
+                " amgPairPasses >= 1"
+            );
+        }
+    }
+
     d.x.upload(xHost, n);
     d.b.upload(bHost, n);
+
+    d.preconditioner = c.preconditioner;
 
     if (c.preconditioner == Preconditioner::Chebyshev)
     {
@@ -1624,12 +2475,29 @@ Result LduSystem::solve
         }
         else
         {
-            d.chebyshev.degree = 0;
+            d.preconditioner = Preconditioner::Jacobi;
         }
     }
-    else
+    else if (c.preconditioner == Preconditioner::AMG)
     {
-        d.chebyshev.degree = 0;
+        if
+        (
+            !d.amgBuilt
+         || d.amgBuiltFor != std::make_pair(c.amgCoarsestSize, c.amgPairPasses)
+        )
+        {
+            d.buildAmg(c.amgCoarsestSize, c.amgPairPasses);
+        }
+
+        if
+        (
+            !d.amgValuesValid
+         || d.amgValuesFor
+         != std::make_pair(c.amgSmootherDegree, c.amgSmootherRatio)
+        )
+        {
+            d.updateAmg(c.amgSmootherDegree, c.amgSmootherRatio);
+        }
     }
 
     // Initial residual and normalisation factor

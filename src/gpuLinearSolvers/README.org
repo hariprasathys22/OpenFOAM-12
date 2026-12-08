@@ -6,7 +6,7 @@ GPU. No changes to the solver applications are required.
 
 | Solver         | Matrices            | Method                                     |
 |----------------+---------------------+--------------------------------------------|
-| =GPUPCG=       | symmetric (e.g. p)  | Jacobi- or Chebyshev-preconditioned CG     |
+| =GPUPCG=       | symmetric (e.g. p)  | Jacobi-, Chebyshev- or AMG-preconditioned CG |
 | =GPUPBiCGStab= | symmetric/asymmetric| Jacobi-preconditioned BiCGStab             |
 
 The LDU matrix is copied to the GPU in CSR form; the sparsity pattern is cached
@@ -47,6 +47,7 @@ Requires a double precision, 32-bit label build (=WM_PRECISION_OPTION=DP=,
     p
     {
         solver          GPUPCG;
+        gpuPreconditioner AMG;
         precision       mixed;
         tolerance       1e-7;
         relTol          0.01;
@@ -67,9 +68,13 @@ Additional controls:
 | precision         | =double=, =mixed= or =single=                | =mixed=          |
 | innerRelTol       | L1 residual reduction of each inner solve    | 1e-3 =single=, 0 |
 | maxRefinements    | Maximum number of iterative refinement steps | 50               |
-| gpuPreconditioner | =Jacobi= or =Chebyshev= (=GPUPCG= only)      | =Jacobi=         |
+| gpuPreconditioner | =Jacobi=, =Chebyshev= or =AMG= (=GPUPCG= only) | =Jacobi=       |
 | chebyshevDegree   | Degree of the Chebyshev polynomial           | 4                |
 | chebyshevRatio    | Eigenvalue ratio of the Chebyshev interval   | 30               |
+| amgSmootherDegree | Degree of the AMG Chebyshev smoother         | 2                |
+| amgSmootherRatio  | Eigenvalue ratio of the AMG smoother interval | 10              |
+| amgCoarsestSize   | Max cells of the coarsest AMG level (<= 1024) | 64              |
+| amgPairPasses     | Pairwise aggregation passes per AMG level    | 2                |
 
 The =preconditioner= keyword is not used by the GPU path; it selects the
 preconditioner of the CPU fallback solver (see Limitations).
@@ -91,6 +96,20 @@ Preconditioners of the inner solve:
   fixed symmetric positive definite operator, so it is valid for CG. Each
   application costs chebyshevDegree - 1 matrix-vector products, so the
   reported iteration count falls by a larger factor than the solution time.
+- =AMG= (recommended for pressure): V-cycle of an aggregation multigrid
+  hierarchy. Cells are agglomerated pairwise by the strongest matrix
+  connection, amgPairPasses times per level (as OpenFOAM's
+  =pairGAMGAgglomeration=), until at most amgCoarsestSize cells remain. The
+  agglomeration is built on the host when first used for a mesh; for every
+  matrix the Galerkin coarse matrices are summed on the GPU, the coarsest
+  matrix is inverted densely on the host, and each level is smoothed with a
+  Chebyshev polynomial of degree amgSmootherDegree. Pre- and post-smoothing
+  are the same polynomial and the coarsest solve is exact, so the V-cycle is
+  a symmetric preconditioner valid for CG.
+
+On pitzDaily with 782k cells (=gpuRegression -mesh x8=) the average number of
+p iterations is 5803 with =Jacobi=, 1546 with =Chebyshev= and 89 with =AMG=,
+and the run time 30.4, 21.9 and 9.7 s (CPU GAMG: 45.8 s).
 
 ** Regression tests
 
@@ -101,8 +120,8 @@ iteration counts and relative L2 differences of p and U from the CPU
 reference:
 #+begin_src sh
     src/gpuLinearSolvers/test/gpuRegression -help
-    src/gpuLinearSolvers/test/gpuRegression -mesh x8 gpuMixed gpuChebyshev \
-        cheb8="precision mixed; gpuPreconditioner Chebyshev; chebyshevDegree 8;"
+    src/gpuLinearSolvers/test/gpuRegression -mesh x8 gpuMixed gpuAMG \
+        amg3="precision mixed; gpuPreconditioner AMG; amgSmootherDegree 3;"
 #+end_src
 
 ** Limitations
@@ -111,7 +130,9 @@ reference:
   processor, ...) fall back to the CPU =PCG=/=PBiCGStab= solvers (DIC/DILU
   preconditioning unless =preconditioner= is specified), with a warning.
 - Jacobi and Chebyshev preconditioning need many more iterations than DIC or
-  GAMG for pressure; the GPU is faster only for large meshes (order 10^5
-  cells or more).
+  GAMG for pressure; with them the GPU is faster only for large meshes (order
+  10^5 cells or more). Use =AMG=.
+- The AMG agglomeration is computed from the coefficients of the first matrix
+  solved on a mesh and reused while the addressing is unchanged.
 - Matrix assembly remains on the CPU; the matrix, source and solution are
   transferred for every solve.

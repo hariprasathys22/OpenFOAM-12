@@ -30,8 +30,8 @@ Description
     The matrix is copied to the GPU in CSR form (the sparsity pattern is cached
     per mesh) and solved by iterative refinement: residuals, the OpenFOAM
     normalisation factor and convergence checks are evaluated in double
-    precision, the correction equation is solved with a Jacobi- or
-    Chebyshev-preconditioned Krylov method in one of the precisions:
+    precision, the correction equation is solved with a Jacobi-, Chebyshev-
+    or AMG-preconditioned Krylov method in one of the precisions:
       - double: double precision matrix and vectors
       - mixed:  single precision matrix and preconditioner, double precision
                 vectors; reduces memory traffic while retaining the double
@@ -48,16 +48,28 @@ Description
         precision      | double, mixed or single           | mixed
         innerRelTol    | Inner solve relative L1 reduction | 1e-3 (single), 0
         maxRefinements | Maximum iterative refinement steps | 50
-        gpuPreconditioner | Jacobi or Chebyshev (GPUPCG only) | Jacobi
+        gpuPreconditioner | Jacobi, Chebyshev or AMG (GPUPCG only) | Jacobi
         chebyshevDegree | Chebyshev polynomial degree      | 4
         chebyshevRatio | Chebyshev eigenvalue interval ratio | 30
+        amgSmootherDegree | AMG Chebyshev smoother degree   | 2
+        amgSmootherRatio | AMG smoother eigenvalue interval ratio | 10
+        amgCoarsestSize | Max cells of the directly solved coarsest level | 64
+        amgPairPasses  | Pairwise aggregation passes per level | 2
     \endtable
 
     The Chebyshev preconditioner is a polynomial in the Jacobi-scaled matrix
     D^-1 A over the eigenvalue interval [lambdaMax/chebyshevRatio, lambdaMax],
     with lambdaMax the Gershgorin bound. Each application costs
-    chebyshevDegree - 1 matrix-vector products. The preconditioner keyword
-    remains that of the CPU fallback solver.
+    chebyshevDegree - 1 matrix-vector products.
+
+    The AMG preconditioner is a V-cycle of an aggregation hierarchy built with
+    pairwise agglomeration (as pairGAMGAgglomeration) of the matrix
+    connection strengths when first used for a mesh. The Galerkin coarse
+    matrices are updated on the GPU for every matrix, smoothed with the
+    Chebyshev polynomial of amgSmootherDegree and the coarsest level is
+    solved directly.
+
+    The preconditioner keyword remains that of the CPU fallback solver.
 
 SourceFiles
     gpuLduSolver.C
@@ -104,6 +116,18 @@ protected:
 
         //- Eigenvalue ratio targeted by the Chebyshev preconditioner
         scalar chebyshevRatio_;
+
+        //- Degree of the AMG Chebyshev smoother
+        label amgSmootherDegree_;
+
+        //- Eigenvalue ratio of the AMG Chebyshev smoother
+        scalar amgSmootherRatio_;
+
+        //- Maximum number of cells of the coarsest AMG level
+        label amgCoarsestSize_;
+
+        //- Number of pairwise aggregation passes per AMG level
+        label amgPairPasses_;
 
 
     // Protected Member Functions

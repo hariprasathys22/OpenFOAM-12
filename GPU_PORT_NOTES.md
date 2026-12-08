@@ -175,10 +175,10 @@ p
 {
     solver          GPUPCG;
     precision       mixed;
-    gpuPreconditioner Chebyshev;  // default Jacobi; see section 5
+    gpuPreconditioner AMG;      // default Jacobi; see section 5
     tolerance       1e-7;
     relTol          0.01;
-    maxIter         20000;      // Jacobi PCG needs many iterations on big meshes
+    maxIter         20000;      // only needed with Jacobi/Chebyshev on big meshes
 }
 pFinal { $p; relTol 0; }
 
@@ -193,8 +193,11 @@ pFinal { $p; relTol 0; }
 ```
 
 Extra controls: `innerRelTol` (default 0; 1e-3 for `single`),
-`maxRefinements` (default 50), `gpuPreconditioner` (`Jacobi`/`Chebyshev`,
-GPUPCG only), `chebyshevDegree` (4), `chebyshevRatio` (30). `DebugSwitches { lduMatrix 2; }` in the
+`maxRefinements` (default 50), `gpuPreconditioner`
+(`Jacobi`/`Chebyshev`/`AMG`, GPUPCG only), `chebyshevDegree` (4),
+`chebyshevRatio` (30), `amgSmootherDegree` (2), `amgSmootherRatio` (10),
+`amgCoarsestSize` (64, max 1024), `amgPairPasses` (2).
+`DebugSwitches { lduMatrix 2; }` in the
 controlDict prints the refinement count per solve.
 
 ### Test cases (already set up in this distro)
@@ -295,6 +298,53 @@ Regression results (`gpuRegression`, all `precision mixed`):
   sensitivity of the impulsive start to the solver/tolerances, not a GPU
   error. GPU vs CPU PCG: p 2.7%, U 0.3%.
 
+### AMG preconditioner (`gpuPreconditioner AMG`)
+
+Unsmoothed-aggregation AMG V-cycle as the PCG preconditioner, all in
+`gpuLduSystem.cu`:
+
+- **Setup (host, once per `lduAddressing`)**: `pairAggregate` = OpenFOAM's
+  pairGAMG rule (pair with the strongest free neighbour, else join the
+  strongest neighbour's aggregate) on weights |aᵢⱼ| of the *first* matrix.
+  `amgPairPasses` (2) passes per level (≈4 cells/aggregate), until
+  ≤ `amgCoarsestSize` (64) cells, or stop if a level coarsens < 20%.
+  `coarsen` builds the coarse CSR pattern, the Galerkin map (coarse entry ←
+  list of fine CSR entries) and aggregate member lists. All uploaded once.
+- **Per matrix (GPU)**: coarse values = `gatherSumKernel` over the Galerkin
+  map (deterministic, no atomics), `csrInvDiagKernel`, `toSingleKernel` (same
+  row-sum preserving FP32 copy as the fine level), Gershgorin bound per level
+  (one download for all levels). The coarsest matrix is downloaded, inverted
+  by Gauss-Jordan on the host (`invertDense`) and uploaded (FP64 + FP32).
+- **V-cycle**: Chebyshev pre-smoothing from 0 (degree `amgSmootherDegree`,
+  interval [λ/`amgSmootherRatio`, λ]), residual, restriction = gather over
+  aggregate members, recurse, prolongation = `x += xc[agg]`, residual,
+  Chebyshev post-smoothing from x (`chebyshevInitFromKernel`). Coarsest:
+  dense mat-vec. Same polynomial pre/post + exact coarse solve → symmetric,
+  valid for CG. Then `dotKernel` for r·z.
+- Validation: `amgCoarsestSize` ≤ 1024 (host dense inverse is O(n³) per
+  matrix); Chebyshev/AMG with GPUPBiCGStab is a fatal error.
+
+Results (`gpuRegression`, mixed precision):
+
+| Case | CPU GAMG | GPU Jacobi | GPU Chebyshev | **GPU AMG** |
+|---|---|---|---|---|
+| x1 avg p it / time | 10.6 / 8.6 s | 693 / 40.6 s | 180 / 14.0 s | **27.2 / 9.2 s** |
+| x8 avg p it / time | 41.8 / 45.8 s | 5803 / 30.4 s | 1546 / 21.9 s | **89 / 9.7 s** |
+
+- Accuracy unchanged (x8 L2 vs GAMG: p 0.134, U 0.003, same as other
+  variants). `double` and `single` AMG give the same iterations as `mixed`.
+- Closed domain check (cavity 200×200, all walls + pRefCell, `foamRun`):
+  26.6 avg p it vs 9.1 GAMG, 3.6 s vs 4.0 s, p L2 vs CPU 2e-3, U 2e-4.
+- x8 sweep (all 9.3–11.1 s, so defaults kept): degree 1/2/3/4 → 116/89/78/72
+  iterations; ratio 4/10/30 → 92/89/89; passes 1/2/3 → 76/89/96 (3 passes
+  fastest, 9.3 s); coarsest 16/64/256 → 94/89/78 (both slower).
+- **nsys (x8 AMG, 5 steps)**: GPU kernels total only ~1.3 s
+  (`chebyshevStepKernel` 34%, `residualVecKernel` 26%, PCG SpMV 11%);
+  ~0.4 s in 57k kernel launches. Steady state ≈1.1 s/step vs ≈7.5 s/step
+  for CPU GAMG; **the p solve is no longer the bottleneck — CPU assembly and
+  transfers (~0.9 s/step) are.** First step includes startup + AMG build
+  (~0.6 s).
+
 ---
 
 ## 6. Gotchas learned
@@ -333,21 +383,21 @@ Regression results (`gpuRegression`, all `precision mixed`):
 
 ## 7. Roadmap
 
-1. **GPU AMG preconditioner for p** (biggest win, expect 50–100× fewer
-   iterations). Either:
-   - write a GPU smoothed/aggregation AMG (pairwise agglomeration like
-     OpenFOAM's `pairGAMGAgglomeration`, Jacobi/Chebyshev smoothers, V-cycle
-     as PCG preconditioner), or
-   - wrap NVIDIA AmgX as another `lduMatrix::solver` (needs AmgX built from
-     source against CUDA 13.1).
-   Cheaper interim options: block-Jacobi/ILU(0) (cuSPARSE) preconditioning.
-   *Done:* Chebyshev polynomial preconditioning (3.75× fewer iterations,
-   1.4× faster on x8, 2.9× on x1). AMG remains the big win: Chebyshev is the
-   natural AMG smoother, so the new kernels can be reused.
+1. **GPU AMG preconditioner for p**: *done* (`gpuPreconditioner AMG`,
+   section 5): 65× fewer iterations than Jacobi on x8, 4.7× faster than CPU
+   GAMG overall. Possible improvements, now second order:
+   - K-cycle / scaled coarse correction (needs flexible CG) to bring the
+     iteration count (89) closer to GAMG's (42);
+   - fuse residual + restriction and smoother kernels; CUDA Graph for the
+     V-cycle (57k launches per 5 steps);
+   - GPU dense inverse or Cholesky for the coarsest level;
+   - AMG for `GPUPBiCGStab` (U, k, epsilon) with a nonsymmetric smoother.
+   Also done: Chebyshev polynomial preconditioning.
 2. **Reduce host syncs**: check convergence every k iterations instead of
    every iteration; use CUDA Graphs for the iteration kernel sequence. Matters
    most for small meshes.
-3. **Keep data resident**: avoid re-uploading `psi`/`source`; then move
+3. **Keep data resident** (*now the main bottleneck*): avoid re-uploading
+   `psi`/`source`; then move
    `incompressibleFluid` matrix assembly (`fvm::laplacian`, `fvm::div`, flux
    interpolation) to the GPU.
 4. **Coupled interfaces**: handle cyclic patches on the GPU (interface

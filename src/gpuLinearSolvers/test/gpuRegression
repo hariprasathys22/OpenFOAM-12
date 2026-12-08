@@ -49,11 +49,12 @@ Meshes (pitzDaily, run with foamMultiRun + incompressibleFluid):
   x1   12,225 cells,  endTime 0.05, adjustable time step
   x8   782,400 cells, 5 fixed steps of 1e-6
 
-Variants (default: cpuRef gpuDouble gpuMixed gpuChebyshev):
+Variants (default: cpuRef gpuDouble gpuMixed gpuChebyshev gpuAMG):
   cpuRef        tutorial settings (GAMG p, smoothSolver U), the reference
   gpuDouble     GPUPCG/GPUPBiCGStab, precision double
   gpuMixed      GPUPCG/GPUPBiCGStab, precision mixed
   gpuChebyshev  as gpuMixed with p gpuPreconditioner Chebyshev
+  gpuAMG        as gpuMixed with p gpuPreconditioner AMG
   name="ctrls"  custom GPU variant: ctrls are added to the GPUPCG p controls,
                 e.g. cheb8="gpuPreconditioner Chebyshev; chebyshevDegree 8;"
 
@@ -111,7 +112,7 @@ done
 
 [ "${#meshes[@]}" -gt 0 ] || meshes=(x1 x8)
 [ "${#variants[@]}" -gt 0 ] \
- || variants=(cpuRef gpuDouble gpuMixed gpuChebyshev)
+ || variants=(cpuRef gpuDouble gpuMixed gpuChebyshev gpuAMG)
 
 [ -n "$WM_PROJECT_DIR" ] || error "OpenFOAM environment not set"
 command -v foamMultiRun > /dev/null || error "foamMultiRun not found"
@@ -127,6 +128,7 @@ variantControls() {
         gpuDouble)      echo "precision double;" ;;
         gpuMixed)       echo "precision mixed;" ;;
         gpuChebyshev)   echo "precision mixed; gpuPreconditioner Chebyshev;" ;;
+        gpuAMG)         echo "precision mixed; gpuPreconditioner AMG;" ;;
         *=*)            echo "${1#*=}" ;;
         *)              error "Unknown variant '$1'" ;;
     esac

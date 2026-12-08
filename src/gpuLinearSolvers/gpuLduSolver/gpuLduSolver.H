@@ -48,7 +48,7 @@ Description
         precision      | double, mixed or single           | mixed
         innerRelTol    | Inner solve relative L1 reduction | 1e-3 (single), 0
         maxRefinements | Maximum iterative refinement steps | 50
-        gpuPreconditioner | Jacobi, Chebyshev or AMG (GPUPCG only) | Jacobi
+        gpuPreconditioner | Jacobi, Chebyshev or AMG (GPUPCG only) | AMG (GPUPCG), Jacobi (GPUPBiCGStab)
         chebyshevDegree | Chebyshev polynomial degree      | 4
         chebyshevRatio | Chebyshev eigenvalue interval ratio | 30
         amgSmootherDegree | AMG Chebyshev smoother degree   | 2
@@ -110,6 +110,10 @@ protected:
 
         //- Preconditioner of the correction solve
         gpuLinearSolvers::Preconditioner preconditioner_;
+
+        //- Whether gpuPreconditioner is specified; otherwise AMG is used for
+        //  PCG and Jacobi for PBiCGStab
+        bool preconditionerSpecified_;
 
         //- Degree of the Chebyshev preconditioner polynomial
         label chebyshevDegree_;

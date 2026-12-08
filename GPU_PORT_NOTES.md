@@ -175,7 +175,7 @@ p
 {
     solver          GPUPCG;
     precision       mixed;
-    gpuPreconditioner AMG;      // default Jacobi; see section 5
+    gpuPreconditioner AMG;      // the GPUPCG default (since 8 Dec); see section 5
     tolerance       1e-7;
     relTol          0.01;
     maxIter         20000;      // only needed with Jacobi/Chebyshev on big meshes
@@ -194,7 +194,8 @@ pFinal { $p; relTol 0; }
 
 Extra controls: `innerRelTol` (default 0; 1e-3 for `single`),
 `maxRefinements` (default 50), `gpuPreconditioner`
-(`Jacobi`/`Chebyshev`/`AMG`, GPUPCG only), `chebyshevDegree` (4),
+(`Jacobi`/`Chebyshev`/`AMG`; default `AMG` for GPUPCG, `Jacobi` for
+GPUPBiCGStab, which supports only Jacobi), `chebyshevDegree` (4),
 `chebyshevRatio` (30), `amgSmootherDegree` (2), `amgSmootherRatio` (10),
 `amgCoarsestSize` (64, max 1024), `amgPairPasses` (2).
 `DebugSwitches { lduMatrix 2; }` in the
@@ -383,9 +384,10 @@ Results (`gpuRegression`, mixed precision):
 
 ## 7. Roadmap
 
-1. **GPU AMG preconditioner for p**: *done* (`gpuPreconditioner AMG`,
-   section 5): 65× fewer iterations than Jacobi on x8, 4.7× faster than CPU
-   GAMG overall. Possible improvements, now second order:
+1. **GPU AMG preconditioner for p**: *done* and the GPUPCG default
+   (`gpuPreconditioner AMG`, section 5): 65× fewer iterations than Jacobi on
+   x8, 4.7× faster than CPU GAMG overall. Possible improvements, now second
+   order:
    - K-cycle / scaled coarse correction (needs flexible CG) to bring the
      iteration count (89) closer to GAMG's (42);
    - fuse residual + restriction and smoother kernels; CUDA Graph for the

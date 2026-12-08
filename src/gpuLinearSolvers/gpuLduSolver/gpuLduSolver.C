@@ -125,6 +125,8 @@ void Foam::gpuLduSolver::readControls()
         controlDict_.lookupOrDefault<word>("gpuPreconditioner", "Jacobi")
     );
 
+    preconditionerSpecified_ = controlDict_.found("gpuPreconditioner");
+
     if (preconditioner == "Jacobi")
     {
         preconditioner_ = gpuLinearSolvers::Preconditioner::Jacobi;
@@ -231,7 +233,11 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
     controls.innerRelTol = innerRelTol_;
     controls.maxRefinements = maxRefinements_;
     controls.precision = precision_;
-    controls.preconditioner = preconditioner_;
+    controls.preconditioner =
+        preconditionerSpecified_ ? preconditioner_
+      : method == gpuLinearSolvers::Method::PCG
+      ? gpuLinearSolvers::Preconditioner::AMG
+      : gpuLinearSolvers::Preconditioner::Jacobi;
     controls.chebyshevDegree = chebyshevDegree_;
     controls.chebyshevRatio = chebyshevRatio_;
     controls.amgSmootherDegree = amgSmootherDegree_;
@@ -241,7 +247,7 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
 
     if
     (
-        preconditioner_ != gpuLinearSolvers::Preconditioner::Jacobi
+        controls.preconditioner != gpuLinearSolvers::Preconditioner::Jacobi
      && method != gpuLinearSolvers::Method::PCG
     )
     {
@@ -368,6 +374,7 @@ Foam::gpuLduSolver::gpuLduSolver
     innerRelTol_(0),
     maxRefinements_(50),
     preconditioner_(gpuLinearSolvers::Preconditioner::Jacobi),
+    preconditionerSpecified_(false),
     chebyshevDegree_(4),
     chebyshevRatio_(30),
     amgSmootherDegree_(2),

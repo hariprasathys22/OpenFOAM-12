@@ -51,11 +51,12 @@ Meshes (pitzDaily, run with foamMultiRun + incompressibleFluid):
 
 Variants (default: cpuRef gpuDouble gpuMixed gpuChebyshev gpuAMG):
   cpuRef        tutorial settings (GAMG p, smoothSolver U), the reference
-  gpuDouble     GPUPCG/GPUPBiCGStab, precision double
-  gpuMixed      GPUPCG/GPUPBiCGStab, precision mixed
+  gpuDouble     GPUPCG/GPUPBiCGStab, precision double, Jacobi
+  gpuMixed      GPUPCG/GPUPBiCGStab, precision mixed, Jacobi
   gpuChebyshev  as gpuMixed with p gpuPreconditioner Chebyshev
-  gpuAMG        as gpuMixed with p gpuPreconditioner AMG
-  name="ctrls"  custom GPU variant: ctrls are added to the GPUPCG p controls,
+  gpuAMG        as gpuMixed with p gpuPreconditioner AMG (the default)
+  name="ctrls"  custom GPU variant: ctrls are added to the GPUPCG p controls
+                (AMG unless gpuPreconditioner is given),
                 e.g. cheb8="gpuPreconditioner Chebyshev; chebyshevDegree 8;"
 
 Results of existing variants are reused unless -rerun is given. The cpuRef
@@ -125,8 +126,8 @@ tutorial="$FOAM_TUTORIALS/incompressibleFluid/pitzDaily"
 variantControls() {
     case "$1" in
         cpuRef)         echo "cpu" ;;
-        gpuDouble)      echo "precision double;" ;;
-        gpuMixed)       echo "precision mixed;" ;;
+        gpuDouble)      echo "precision double; gpuPreconditioner Jacobi;" ;;
+        gpuMixed)       echo "precision mixed; gpuPreconditioner Jacobi;" ;;
         gpuChebyshev)   echo "precision mixed; gpuPreconditioner Chebyshev;" ;;
         gpuAMG)         echo "precision mixed; gpuPreconditioner AMG;" ;;
         *=*)            echo "${1#*=}" ;;

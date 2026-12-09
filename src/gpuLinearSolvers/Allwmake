@@ -57,18 +57,27 @@ then
 fi
 rm -f "$buildDir/cmathTest.cu" "$buildDir/cmathTest.o" "$buildDir/cmathTest.log"
 
-cudaSrc=cuda/gpuLduSystem.cu
+cudaSrc="cuda/gpuLduSystem.cu cuda/gpuPisoSystem.cu"
 cudaLib=$FOAM_LIBBIN/libgpuLinearSolversCuda.so
 
-if [ ! -f "$cudaLib" ] \
-|| [ "$cudaSrc" -nt "$cudaLib" ] \
-|| [ cuda/gpuLduSystem.H -nt "$cudaLib" ]
+# Rebuild if any CUDA source or interface header is newer than the library
+cudaRebuild=
+[ -f "$cudaLib" ] || cudaRebuild=yes
+for f in cuda/*.cu cuda/*.H
+do
+    [ "$f" -nt "$cudaLib" ] && cudaRebuild=yes
+done
+
+if [ -n "$cudaRebuild" ]
 then
     echo "nvcc $cudaSrc (arch $CUDA_ARCH) -> $cudaLib"
     "$NVCC" -std=c++17 -O3 -arch="$CUDA_ARCH" --cudart static $cudaIncFlags \
-        -Xcompiler -fPIC,-Wall -shared "$cudaSrc" -o "$cudaLib" || exit 1
+        -Xcompiler -fPIC,-Wall -shared $cudaSrc -o "$cudaLib" || exit 1
 fi
 
-wmake $targetType
+wmake $targetType || exit 1
+
+# Applications using the GPU library
+wmake $targetType applications/gpuIcoFoam
 
 #------------------------------------------------------------------------------

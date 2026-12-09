@@ -189,20 +189,24 @@ public:
     );
 
     //- Upload the matrix coefficients. lower may be null if symmetric.
+    //  If onDevice the arrays are device pointers, otherwise host arrays.
     void setCoeffs
     (
         const double* diag,
         const double* upper,
-        const double* lower
+        const double* lower,
+        const bool onDevice = false
     );
 
     //- Solve A x = b. x holds the initial guess on entry.
+    //  If onDevice x and b are device pointers, otherwise host arrays.
     Result solve
     (
         const Method method,
         double* x,
         const double* b,
-        const Controls& controls
+        const Controls& controls,
+        const bool onDevice = false
     );
 };
 

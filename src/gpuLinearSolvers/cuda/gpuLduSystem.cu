@@ -148,12 +148,42 @@ public:
 
     void upload(const T* host, const std::size_t n)
     {
+        copyFrom(host, n, false);
+    }
+
+    //- Copy n values from host or device memory
+    void copyFrom(const T* src, const std::size_t n, const bool onDevice)
+    {
         resize(n);
         if (n)
         {
             GPU_CHECK
             (
-                cudaMemcpy(ptr_, host, n*sizeof(T), cudaMemcpyHostToDevice)
+                cudaMemcpy
+                (
+                    ptr_, src, n*sizeof(T),
+                    onDevice
+                  ? cudaMemcpyDeviceToDevice
+                  : cudaMemcpyHostToDevice
+                )
+            );
+        }
+    }
+
+    //- Copy n values to host or device memory
+    void copyTo(T* dst, const std::size_t n, const bool onDevice) const
+    {
+        if (n)
+        {
+            GPU_CHECK
+            (
+                cudaMemcpy
+                (
+                    dst, ptr_, n*sizeof(T),
+                    onDevice
+                  ? cudaMemcpyDeviceToDevice
+                  : cudaMemcpyDeviceToHost
+                )
             );
         }
     }
@@ -2354,18 +2384,19 @@ void LduSystem::setCoeffs
 (
     const double* diag,
     const double* upper,
-    const double* lower
+    const double* lower,
+    const bool onDevice
 )
 {
     Impl& d = *impl_;
 
-    d.diag.upload(diag, d.nCells);
-    d.upper.upload(upper, d.nFaces);
+    d.diag.copyFrom(diag, d.nCells, onDevice);
+    d.upper.copyFrom(upper, d.nFaces, onDevice);
 
     const double* lowerDev = d.upper.get();
     if (lower)
     {
-        d.lower.upload(lower, d.nFaces);
+        d.lower.copyFrom(lower, d.nFaces, onDevice);
         lowerDev = d.lower.get();
     }
 
@@ -2399,9 +2430,10 @@ void LduSystem::setCoeffs
 Result LduSystem::solve
 (
     const Method method,
-    double* xHost,
-    const double* bHost,
-    const Controls& c
+    double* xIn,
+    const double* bIn,
+    const Controls& c,
+    const bool onDevice
 )
 {
     Impl& d = *impl_;
@@ -2457,8 +2489,8 @@ Result LduSystem::solve
         }
     }
 
-    d.x.upload(xHost, n);
-    d.b.upload(bHost, n);
+    d.x.copyFrom(xIn, n, onDevice);
+    d.b.copyFrom(bIn, n, onDevice);
 
     d.preconditioner = c.preconditioner;
 
@@ -2636,7 +2668,7 @@ Result LduSystem::solve
         }
     }
 
-    d.x.download(xHost, n);
+    d.x.copyTo(xIn, n, onDevice);
 
     return res;
 }

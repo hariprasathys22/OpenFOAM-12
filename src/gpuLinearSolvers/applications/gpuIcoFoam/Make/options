@@ -1,0 +1,10 @@
+EXE_INC = \
+    -I$(FOAM_APP)/legacy/incompressible/icoFoam \
+    -I$(LIB_SRC)/gpuLinearSolvers/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+EXE_LIBS = \
+    -lfiniteVolume \
+    -lmeshTools \
+    -L$(FOAM_LIBBIN) -lgpuLinearSolvers -lgpuLinearSolversCuda

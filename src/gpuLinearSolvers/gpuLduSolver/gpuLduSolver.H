@@ -42,7 +42,8 @@ Description
     coupled interfaces, e.g. cyclic patches) fall back to the equivalent CPU
     solver, with a warning.
 
-    Controls in addition to the standard maxIter, minIter, tolerance, relTol:
+    Controls in addition to the standard maxIter, minIter, tolerance, relTol
+    (read by gpuSolverControls):
     \table
         Property       | Description                       | Default
         precision      | double, mixed or single           | mixed
@@ -97,47 +98,7 @@ class gpuLduSolver
 {
 protected:
 
-    // Protected Data
-
-        //- Precision of the correction solve
-        gpuLinearSolvers::Precision precision_;
-
-        //- Relative L1 residual reduction requested from each inner solve
-        scalar innerRelTol_;
-
-        //- Maximum number of iterative refinement steps
-        label maxRefinements_;
-
-        //- Preconditioner of the correction solve
-        gpuLinearSolvers::Preconditioner preconditioner_;
-
-        //- Whether gpuPreconditioner is specified; otherwise AMG is used for
-        //  PCG and Jacobi for PBiCGStab
-        bool preconditionerSpecified_;
-
-        //- Degree of the Chebyshev preconditioner polynomial
-        label chebyshevDegree_;
-
-        //- Eigenvalue ratio targeted by the Chebyshev preconditioner
-        scalar chebyshevRatio_;
-
-        //- Degree of the AMG Chebyshev smoother
-        label amgSmootherDegree_;
-
-        //- Eigenvalue ratio of the AMG Chebyshev smoother
-        scalar amgSmootherRatio_;
-
-        //- Maximum number of cells of the coarsest AMG level
-        label amgCoarsestSize_;
-
-        //- Number of pairwise aggregation passes per AMG level
-        label amgPairPasses_;
-
-
     // Protected Member Functions
-
-        //- Read the control parameters from the controlDict_
-        virtual void readControls();
 
         //- Return true if the GPU path supports this matrix
         bool gpuSupported() const;

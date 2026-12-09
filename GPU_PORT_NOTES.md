@@ -98,14 +98,47 @@ the CUDA include tree with a patched header in
 ```
 src/gpuLinearSolvers/
 ├── cuda/gpuLduSystem.H        plain C++ interface (no OpenFOAM, no CUDA types)
-├── cuda/gpuLduSystem.cu       all CUDA code (compiled by nvcc)
-├── gpuLduSolver/              base class: controls, GPU cache, CPU fallback
+├── cuda/gpuLduSystem.cu       linear solvers (CUDA, compiled by nvcc)
+├── cuda/gpuPisoSystem.H       plain C++ interface of the GPU PISO algorithm
+├── cuda/gpuPisoSystem.cu      GPU mesh/fields + icoFoam matrix assembly
+├── gpuSolverControls/         reads fvSolution GPU controls (shared)
+├── gpuLduSolver/              base class: GPU cache, CPU fallback
 ├── GPUPCG/                    symmetric solver (registered in symMatrix table)
 ├── GPUPBiCGStab/              sym + asym solver
+├── applications/gpuIcoFoam/   full-GPU icoFoam (built by Allwmake after lib)
+├── test/gpuRegression         pitzDaily x1/x8 solver regression
+├── test/gpuIcoFoamTest        icoFoam vs gpuIcoFoam round-off check
 ├── Make/{files,options}
 ├── Allwmake, Allwclean
 └── README.org
 ```
+
+Both `.cu` files go into `libgpuLinearSolversCuda.so` (one nvcc command,
+rebuilt when any `cuda/*` file is newer). `gpuIcoFoam` lives under the
+library, not `applications/legacy`, because `wmake -all legacy` would try to
+build it on machines without CUDA.
+
+### gpuIcoFoam design (template for the VoF port)
+
+- **Geometry from OpenFOAM, uploaded once**: V, Sf, magSf, weights,
+  (nonOrth)deltaCoeffs, nonOrthCorrectionVectors, patch deltaCoeffs. Faces
+  numbered internal first, then all non-empty patch faces concatenated.
+- **Cell-face CSR gather** (`cellFacePtr/cellFace`, code `f` = owner or
+  boundary, `~f` = neighbour): every per-cell sum (negSumDiag, H, grad,
+  surfaceIntegrate, boundary diag/source) loops over the cell's faces in a
+  fixed order → deterministic, no atomics.
+- **Every kernel mirrors one OpenFOAM function**, same operation order
+  (e.g. interpolation `w*(vP - vN) + vN`, ddtCorr coefficient
+  `1 - min(|phiCorr|/(|phi0| + small), 1)`). Result: icoFoam vs gpuIcoFoam
+  differ by 1e-11 (cavity) / 1e-12–1e-15 (elbow) with identical iteration
+  counts, i.e. round-off.
+- **U as 3 component arrays**, U matrix coefficients shared; boundary
+  internalCoeffs stored as one scalar (same for all components for the
+  supported BCs).
+- **LduSystem device API** (`setCoeffs(..., onDevice)`, `solve(...,
+  onDevice)`): matrices built on the GPU go straight into the solver.
+- **Strict start-up checks**: unsupported schemes/BCs/parallel/moving mesh
+  are fatal errors naming the offending entry (no silent wrong answers).
 
 ### Key design decisions
 
@@ -346,6 +379,42 @@ Results (`gpuRegression`, mixed precision):
   transfers (~0.9 s/step) are.** First step includes startup + AMG build
   (~0.6 s).
 
+### gpuIcoFoam (full GPU icoFoam)
+
+Validation (`test/gpuIcoFoamTest`, both apps with the same GPU solvers,
+tolerance 1e-10, writePrecision 17): cavity U 1.5e-12, p 2.1e-11, phi
+1.6e-12; elbow (non-orthogonal, corrected) U 4.7e-15, p 1.7e-12, phi 3.3e-15
+— round-off. Identical p iteration counts on elbow (26220).
+
+Cavity 1000×1000 (1M cells), nu 1e-4 (Re 1000), Δt 5e-5 (Co 0.45), 20 steps:
+
+| Solver | ms/step | avg p it |
+|---|---|---|
+| icoFoam PCG+DIC (1 core) | 33,400 | 919 |
+| icoFoam GAMG (1 core) | 5,900 | 22.6 |
+| icoFoam + GPUPCG/GPUPBiCGStab | 940 | 110 |
+| **gpuIcoFoam** | **590** | 108 |
+
+nsys: GPU assembly ≈ 5 ms/step (1% of GPU time); linear solvers 99%;
+~15k kernel launches/step. Next levers are solver-side: AMG iteration count
+(108 vs GAMG 22.6) and launch/sync overhead (CUDA Graphs).
+
+Note: the first 1M-cavity attempt (nu 0.01, Δt 1e-4, diffusion number 100)
+diverged for **all** solvers including CPU (smoothSolver U hit maxIter);
+use a physically sensible setup for benchmarks.
+
+### Customer casting case (NovaDesign `cases/flow/simulation`)
+
+foamMultiRun: `demonf1` = custom `incompressibleVoFEnergy` (metal/air VoF,
+MULES + interfaceCompression vanLeer, surface tension, p_rgh, T and T.air,
+custom `tabulatedSolidificationMelting` fvModel, laminar), `mold` = `solid`
+(e), coupled by `coupledTemperature`. Mesh 3,172 + 8,638 cells, run with
+**62 MPI ranks** on blueCFD (Windows, MinGW) → 4,095 steps in ~33 min,
+430–500 ms/step even when every solve takes 1 iteration (cooling phase):
+MPI overhead (~50 cells/rank) + ASCII writes every 0.1 s (~640k files). The
+GPU cannot help at this size; run on 1–4 cores with binary writes first.
+Source of the two custom pieces was not in the case folder.
+
 ---
 
 ## 6. Gotchas learned
@@ -375,6 +444,10 @@ Results (`gpuRegression`, mixed precision):
   explicitly.
 - **`foamMultiRun` indents its log lines** (`        ExecutionTime = ...`,
   `        End`); anchor greps with `^\s*`.
+- **`wsl.exe -- bash -c "..."` quoting** breaks on `$`, `'` and `(`; write a
+  script to `~/x.sh` (LF endings) and run `wsl.exe -- bash ~/x.sh`.
+- **The Windows view of `\\wsl.localhost` files can be stale** right after an
+  edit; verify with `grep` from WSL.
 - **WSL + systemd**: `/tmp` written from Windows isn't visible to the distro
   in some cases; put scratch scripts in `$HOME`.
 - **Don't install a Linux NVIDIA driver inside WSL**; the GPU comes from the
@@ -398,12 +471,24 @@ Results (`gpuRegression`, mixed precision):
 2. **Reduce host syncs**: check convergence every k iterations instead of
    every iteration; use CUDA Graphs for the iteration kernel sequence. Matters
    most for small meshes.
-3. **Keep data resident** (*now the main bottleneck*): avoid re-uploading
-   `psi`/`source`; then move
-   `incompressibleFluid` matrix assembly (`fvm::laplacian`, `fvm::div`, flux
-   interpolation) to the GPU.
+3. **Keep data resident / GPU assembly**: *done for icoFoam*
+   (`gpuIcoFoam`, `cuda/gpuPisoSystem.cu`). Next, in order, reusing the same
+   mesh/field/assembly layer — the path to `incompressibleVoF`:
+   1. `fluidSolver` pieces: adjustable Δt (maxCo), `pimpleControl`
+      (nOuterCorrectors, Final solver dicts), relaxation;
+   2. `incompressibleFluid`-style PIMPLE with `linearUpwind`/`upwind`
+      (weights + explicit correction), `fixedFluxPressure` /
+      `constrainPressure`, time-varying BCs (`uniformFixedValue`,
+      `flowRateInletVelocity`, `inletOutlet`, `prghTotalPressure`);
+   3. `incompressibleVoF`: MULES explicit/limiter + `MULESCorr` implicit
+      upwind predictor, `interfaceCompression` (vanLeer), interface
+      properties (nHat, curvature, surface tension), `rho`/`rhoPhi`,
+      `p_rgh` buoyancy (`gh`, `ghf`), `fvc::reconstruct`;
+   4. energy equations + solidification source (needs the customer source);
+   5. `solid` region + `coupledTemperature` CHT coupling (two GPU systems).
+   Each step validated like `gpuIcoFoamTest` (same GPU solvers, round-off).
 4. **Coupled interfaces**: handle cyclic patches on the GPU (interface
    coefficients in the SpMV) so cases like `pipeCyclic` don't fall back.
 5. **Multi-GPU / MPI**: processor-boundary halo exchange in the SpMV.
-6. **Regression tests**: *done*, `src/gpuLinearSolvers/test/gpuRegression`.
-   Run it before/after every change.
+6. **Regression tests**: *done*, `src/gpuLinearSolvers/test/gpuRegression`
+   and `test/gpuIcoFoamTest`. Run them before/after every change.

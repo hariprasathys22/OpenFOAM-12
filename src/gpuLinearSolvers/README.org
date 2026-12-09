@@ -110,6 +110,39 @@ On pitzDaily with 782k cells (=gpuRegression -mesh x8=) the average number of
 p iterations is 5803 with =Jacobi=, 1546 with =Chebyshev= and 89 with =AMG=,
 and the run time 30.4, 21.9 and 9.7 s (CPU GAMG: 45.8 s).
 
+** gpuIcoFoam: full GPU solver
+
+=gpuIcoFoam= (=applications/gpuIcoFoam=) is icoFoam with the whole PISO
+algorithm on the GPU: the mesh geometry, U, p and phi stay on the GPU, the
+momentum and pressure matrices are assembled there (=cuda/gpuPisoSystem.cu=)
+and solved with the GPU linear solvers. Fields are copied to the host only to
+be written. It is built with the library and run like icoFoam on an icoFoam
+case; the =p= and =U= solver entries take the =GPUPCG= and =GPUPBiCGStab=
+controls.
+
+The assembly reproduces the OpenFOAM discretisation (=fvMatrix=, Gauss
+convection and Laplacian schemes, Euler =ddt= and =ddtCorr=, =adjustPhi=,
+=setReference=); run with the same GPU linear solvers, icoFoam and
+gpuIcoFoam agree to round-off (=test/gpuIcoFoamTest=: cavity 2e-11, elbow
+2e-12 relative L2 in p).
+
+Supported: Euler, =div(phi,U) Gauss linear=, =Gauss linear
+corrected|uncorrected|orthogonal= Laplacians, =Gauss linear= gradients,
+=linear= interpolation, U =fixedValue=, =noSlip=, =movingWallVelocity=,
+=zeroGradient=, p =fixedValue=, =zeroGradient=, =empty= patches; serial runs
+of static meshes. Anything else is a fatal error at start-up.
+
+Cavity, 1M cells, Re 1000, Co 0.45 (one CPU core for comparison):
+| Solver                          | Time per step | p iterations |
+|---------------------------------+---------------+--------------|
+| icoFoam, PCG + DIC              | 33.4 s        | 919          |
+| icoFoam, GAMG                   | 5.9 s         | 22.6         |
+| icoFoam + GPU linear solvers    | 0.94 s        | 110          |
+| gpuIcoFoam                      | 0.59 s        | 108          |
+
+The GPU assembly takes about 5 ms per step (1% of the GPU time); the step
+time is now dominated by the linear solvers.
+
 ** Regression tests
 
 =test/gpuRegression= builds the pitzDaily case on the standard (x1, 12k
@@ -123,6 +156,14 @@ reference:
         amg3="precision mixed; gpuPreconditioner AMG; amgSmootherDegree 3;"
 #+end_src
 
+=test/gpuIcoFoamTest= runs icoFoam and gpuIcoFoam with the same GPU linear
+solvers on the cavity and elbow tutorials and prints the relative L2
+differences of U, p and phi:
+#+begin_src sh
+    src/gpuLinearSolvers/test/gpuIcoFoamTest            # cavity elbow
+    src/gpuLinearSolvers/test/gpuIcoFoamTest cavity500  # 500 x 500 cavity
+#+end_src
+
 ** Limitations
 
 - Parallel (MPI) runs and matrices with coupled interfaces (cyclic, AMI,
@@ -133,5 +174,6 @@ reference:
   10^5 cells or more). =GPUPBiCGStab= supports only Jacobi.
 - The AMG agglomeration is computed from the coefficients of the first matrix
   solved on a mesh and reused while the addressing is unchanged.
-- Matrix assembly remains on the CPU; the matrix, source and solution are
-  transferred for every solve.
+- With the =GPUPCG=/=GPUPBiCGStab= solvers matrix assembly remains on the
+  CPU and the matrix, source and solution are transferred for every solve;
+  only =gpuIcoFoam= assembles on the GPU.

@@ -24,6 +24,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "gpuLduSolver.H"
+#include "gpuSolverControls.H"
 #include "HashSet.H"
 
 #include <map>
@@ -78,123 +79,6 @@ static gpuLinearSolvers::LduSystem& gpuSystem(const lduAddressing& addr)
 
 // * * * * * * * * * * * * Protected Member Functions  * * * * * * * * * * * //
 
-void Foam::gpuLduSolver::readControls()
-{
-    lduMatrix::solver::readControls();
-
-    const word precision
-    (
-        controlDict_.lookupOrDefault<word>("precision", "mixed")
-    );
-
-    if (precision == "double")
-    {
-        precision_ = gpuLinearSolvers::Precision::full;
-    }
-    else if (precision == "mixed")
-    {
-        precision_ = gpuLinearSolvers::Precision::mixed;
-    }
-    else if (precision == "single")
-    {
-        precision_ = gpuLinearSolvers::Precision::single;
-    }
-    else
-    {
-        FatalIOErrorInFunction(controlDict_)
-            << "Unknown precision " << precision
-            << " for field " << fieldName_ << nl
-            << "Valid precisions are: (double mixed single)"
-            << exit(FatalIOError);
-    }
-
-    innerRelTol_ = controlDict_.lookupOrDefault<scalar>
-    (
-        "innerRelTol",
-        precision_ == gpuLinearSolvers::Precision::single ? 1e-3 : 0
-    );
-
-    maxRefinements_ = controlDict_.lookupOrDefault<label>
-    (
-        "maxRefinements",
-        50
-    );
-
-    const word preconditioner
-    (
-        controlDict_.lookupOrDefault<word>("gpuPreconditioner", "Jacobi")
-    );
-
-    preconditionerSpecified_ = controlDict_.found("gpuPreconditioner");
-
-    if (preconditioner == "Jacobi")
-    {
-        preconditioner_ = gpuLinearSolvers::Preconditioner::Jacobi;
-    }
-    else if (preconditioner == "Chebyshev")
-    {
-        preconditioner_ = gpuLinearSolvers::Preconditioner::Chebyshev;
-    }
-    else if (preconditioner == "AMG")
-    {
-        preconditioner_ = gpuLinearSolvers::Preconditioner::AMG;
-    }
-    else
-    {
-        FatalIOErrorInFunction(controlDict_)
-            << "Unknown gpuPreconditioner " << preconditioner
-            << " for field " << fieldName_ << nl
-            << "Valid gpuPreconditioners are: (Jacobi Chebyshev AMG)"
-            << exit(FatalIOError);
-    }
-
-    chebyshevDegree_ = controlDict_.lookupOrDefault<label>
-    (
-        "chebyshevDegree",
-        4
-    );
-
-    chebyshevRatio_ = controlDict_.lookupOrDefault<scalar>
-    (
-        "chebyshevRatio",
-        30
-    );
-
-    if (chebyshevDegree_ < 1 || chebyshevRatio_ <= 1)
-    {
-        FatalIOErrorInFunction(controlDict_)
-            << "Invalid Chebyshev controls for field " << fieldName_ << nl
-            << "chebyshevDegree must be >= 1 and chebyshevRatio > 1"
-            << exit(FatalIOError);
-    }
-
-    amgSmootherDegree_ =
-        controlDict_.lookupOrDefault<label>("amgSmootherDegree", 2);
-    amgSmootherRatio_ =
-        controlDict_.lookupOrDefault<scalar>("amgSmootherRatio", 10);
-    amgCoarsestSize_ =
-        controlDict_.lookupOrDefault<label>("amgCoarsestSize", 64);
-    amgPairPasses_ =
-        controlDict_.lookupOrDefault<label>("amgPairPasses", 2);
-
-    if
-    (
-        amgSmootherDegree_ < 1
-     || amgSmootherRatio_ <= 1
-     || amgCoarsestSize_ < 1
-     || amgCoarsestSize_ > 1024
-     || amgPairPasses_ < 1
-    )
-    {
-        FatalIOErrorInFunction(controlDict_)
-            << "Invalid AMG controls for field " << fieldName_ << nl
-            << "amgSmootherDegree must be >= 1, amgSmootherRatio > 1,"
-            << " 1 <= amgCoarsestSize <= 1024 and amgPairPasses >= 1"
-            << exit(FatalIOError);
-    }
-}
-
-
 bool Foam::gpuLduSolver::gpuSupported() const
 {
     if (Pstream::parRun())
@@ -225,37 +109,14 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
 
     const lduAddressing& addr = matrix_.lduAddr();
 
-    gpuLinearSolvers::Controls controls;
+    gpuLinearSolvers::Controls controls
+    (
+        gpuSolverControls(controlDict_, fieldName_, method)
+    );
     controls.maxIter = maxIter_;
     controls.minIter = minIter_;
     controls.tolerance = tolerance_;
     controls.relTol = relTol_;
-    controls.innerRelTol = innerRelTol_;
-    controls.maxRefinements = maxRefinements_;
-    controls.precision = precision_;
-    controls.preconditioner =
-        preconditionerSpecified_ ? preconditioner_
-      : method == gpuLinearSolvers::Method::PCG
-      ? gpuLinearSolvers::Preconditioner::AMG
-      : gpuLinearSolvers::Preconditioner::Jacobi;
-    controls.chebyshevDegree = chebyshevDegree_;
-    controls.chebyshevRatio = chebyshevRatio_;
-    controls.amgSmootherDegree = amgSmootherDegree_;
-    controls.amgSmootherRatio = amgSmootherRatio_;
-    controls.amgCoarsestSize = amgCoarsestSize_;
-    controls.amgPairPasses = amgPairPasses_;
-
-    if
-    (
-        controls.preconditioner != gpuLinearSolvers::Preconditioner::Jacobi
-     && method != gpuLinearSolvers::Method::PCG
-    )
-    {
-        FatalIOErrorInFunction(controlDict_)
-            << "gpuPreconditioner Chebyshev and AMG are only supported by"
-            << " GPUPCG (field " << fieldName_ << ")"
-            << exit(FatalIOError);
-    }
 
     gpuLinearSolvers::Result result;
 
@@ -369,22 +230,8 @@ Foam::gpuLduSolver::gpuLduSolver
         interfaceIntCoeffs,
         interfaces,
         solverControls
-    ),
-    precision_(gpuLinearSolvers::Precision::mixed),
-    innerRelTol_(0),
-    maxRefinements_(50),
-    preconditioner_(gpuLinearSolvers::Preconditioner::Jacobi),
-    preconditionerSpecified_(false),
-    chebyshevDegree_(4),
-    chebyshevRatio_(30),
-    amgSmootherDegree_(2),
-    amgSmootherRatio_(10),
-    amgCoarsestSize_(64),
-    amgPairPasses_(2)
-{
-    // The base-class constructor cannot dispatch to this readControls
-    readControls();
-}
+    )
+{}
 
 
 // ************************************************************************* //

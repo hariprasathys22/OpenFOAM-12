@@ -1,0 +1,276 @@
+#!/bin/bash
+#------------------------------------------------------------------------------
+# =========                 |
+# \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+#  \\    /   O peration     | Website:  https://openfoam.org
+#   \\  /    A nd           | Copyright (C) 2026 OpenFOAM Foundation
+#    \\/     M anipulation  |
+#------------------------------------------------------------------------------
+# License
+#     This file is part of OpenFOAM.
+#
+#     OpenFOAM is free software: you can redistribute it and/or modify it
+#     under the terms of the GNU General Public License as published by
+#     the Free Software Foundation, either version 3 of the License, or
+#     (at your option) any later version.
+#
+#     OpenFOAM is distributed in the hope that it will be useful, but WITHOUT
+#     ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+#     FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+#     for more details.
+#
+#     You should have received a copy of the GNU General Public License
+#     along with OpenFOAM.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Script
+#     gpuIcoFoamTest
+#
+# Description
+#     Validate gpuIcoFoam against icoFoam. Both are run with the same GPU
+#     linear solvers (GPUPCG for p, GPUPBiCGStab for U) so that the field
+#     differences measure only the GPU matrix assembly, which reproduces the
+#     OpenFOAM discretisation and should agree to round-off.
+#
+#     Cases from the icoFoam tutorials:
+#       cavity       orthogonal, pressure reference, moving wall
+#       elbow        non-orthogonal (corrected), velocity inlets,
+#                    fixedValue p / zeroGradient U outlet; div(phi,U) is
+#                    changed to Gauss linear
+#       cavity<N>    cavity with N x N cells, for timing, e.g. cavity1000
+#
+#------------------------------------------------------------------------------
+usage() {
+    exec 1>&2
+    while [ "$#" -ge 1 ]; do echo "$1"; shift; done
+    cat <<USAGE
+
+Usage: ${0##*/} [OPTIONS] [CASE ...]
+options:
+  -root <dir>   run directory (default: \$HOME/cuda/runs/gpuIcoFoam)
+  -help         print the usage
+
+Cases (default: cavity elbow): cavity, elbow, cavity<N> (N x N cells)
+
+USAGE
+    exit 1
+}
+
+error() {
+    echo "Error: $*" 1>&2
+    exit 1
+}
+
+root="$HOME/cuda/runs/gpuIcoFoam"
+cases=()
+
+while [ "$#" -gt 0 ]
+do
+    case "$1" in
+    -h | -help)
+        usage
+        ;;
+    -root)
+        [ "$#" -ge 2 ] || usage "'$1' option requires an argument"
+        root="$2"
+        shift 2
+        ;;
+    -*)
+        usage "Invalid option '$1'"
+        ;;
+    *)
+        cases+=("$1")
+        shift
+        ;;
+    esac
+done
+
+[ "${#cases[@]}" -gt 0 ] || cases=(cavity elbow)
+
+[ -n "$WM_PROJECT_DIR" ] || error "OpenFOAM environment not set"
+command -v gpuIcoFoam > /dev/null || error "gpuIcoFoam not found"
+python3 -c "import numpy" 2> /dev/null || error "python3 with numpy required"
+
+tutorials="$FOAM_TUTORIALS/legacy/incompressible/icoFoam"
+
+
+# Write the GPU solver entries into system/fvSolution of the current case
+gpuSolvers() {
+    foamDictionary -entry solvers -remove system/fvSolution > /dev/null
+    cat >> system/fvSolution <<EOF
+
+solvers
+{
+    p
+    {
+        solver          GPUPCG;
+        precision       double;
+        tolerance       1e-10;
+        relTol          0;
+    }
+
+    pFinal
+    {
+        \$p;
+    }
+
+    U
+    {
+        solver          GPUPBiCGStab;
+        precision       double;
+        tolerance       1e-10;
+        relTol          0;
+    }
+}
+EOF
+}
+
+
+# Create the base case $1 in directory $2
+makeBase() {
+    local name="$1"
+    local dir="$2"
+
+    [ -d "$dir/constant/polyMesh" ] && return 0
+
+    echo "Creating $dir"
+    rm -rf "$dir"
+    mkdir -p "$(dirname "$dir")"
+
+    case "$name" in
+    cavity)
+        cp -r "$tutorials/cavity/cavity" "$dir"
+        ;;
+    cavity[0-9]*)
+        local nc="${name#cavity}"
+        cp -r "$tutorials/cavity/cavity" "$dir"
+        (
+            cd "$dir" || exit 1
+            sed -i "s/(20 20 1)/($nc $nc 1)/" system/blockMeshDict
+            # Keep the Courant number of the 20 x 20 case, 20 steps
+            dt=$(python3 -c "print(0.005*20/$nc)")
+            foamDictionary -entry deltaT -set "$dt" system/controlDict
+            foamDictionary -entry endTime -set "$(python3 -c "print(20*$dt)")" \
+                system/controlDict
+            foamDictionary -entry writeControl -set timeStep system/controlDict
+            foamDictionary -entry writeInterval -set 20 system/controlDict
+        ) > /dev/null
+        ;;
+    elbow)
+        cp -r "$tutorials/elbow" "$dir"
+        (
+            cd "$dir" || exit 1
+            fluentMeshToFoam elbow.msh > log.fluentMeshToFoam 2>&1 || exit 1
+            sed -i 's/div(phi,U) .*;/div(phi,U)      Gauss linear;/' \
+                system/fvSchemes
+        ) || error "Creating $dir failed"
+        ;;
+    *)
+        error "Unknown case $name"
+        ;;
+    esac
+
+    (
+        cd "$dir" || exit 1
+        gpuSolvers
+        echo 'libs ("libgpuLinearSolvers.so");' >> system/controlDict
+        foamDictionary -entry writePrecision -set 17 system/controlDict \
+            > /dev/null
+        [ -d constant/polyMesh ] || blockMesh > log.blockMesh 2>&1
+    ) || error "Creating $dir failed"
+}
+
+
+# Run application $2 in a copy of base case $1
+run() {
+    local base="$1"
+    local app="$2"
+    local dir="$base/../$(basename "$base")_$app"
+
+    rm -rf "$dir"
+    cp -r "$base" "$dir"
+    echo "Running $app in $dir"
+    (cd "$dir" && $app > log.$app 2>&1) \
+     || echo "    Error: $app failed, see $dir/log.$app"
+}
+
+
+for name in "${cases[@]}"
+do
+    base="$root/$name/base"
+    makeBase "$name" "$base"
+
+    run "$base" icoFoam
+    run "$base" gpuIcoFoam
+
+    python3 - "$root/$name" <<'EOF'
+import math
+import os
+import re
+import sys
+
+import numpy as np
+
+root = sys.argv[1]
+cpu = os.path.join(root, "base_icoFoam")
+gpu = os.path.join(root, "base_gpuIcoFoam")
+
+
+def latestTime(case):
+    times = []
+    for d in os.listdir(case):
+        try:
+            if float(d) > 0:
+                times.append((float(d), d))
+        except ValueError:
+            pass
+    return max(times)[1] if times else None
+
+
+def field(case, name):
+    t = latestTime(case)
+    if t is None:
+        return None, None
+    text = open(os.path.join(case, t, name)).read()
+    m = re.search(
+        r"internalField\s+nonuniform\s+List<\w+>\s*(\d+)\s*\((.*?)\n\)\s*;",
+        text, re.S)
+    if not m:
+        return t, None
+    values = m.group(2).replace("(", " ").replace(")", " ").split()
+    return t, np.array(values, dtype=float)
+
+
+def stats(case, app):
+    log = os.path.join(case, "log." + app)
+    time = math.nan
+    pIters = []
+    for line in open(log):
+        line = line.strip()
+        if line.startswith("ExecutionTime"):
+            time = float(line.split()[2])
+        m = re.search(r"Solving for p,.*No Iterations (\d+)", line)
+        if m:
+            pIters.append(int(m.group(1)))
+    return time, pIters
+
+
+print()
+print(os.path.basename(root))
+tc, ic = stats(cpu, "icoFoam")
+tg, ig = stats(gpu, "gpuIcoFoam")
+print("  icoFoam    %8.2f s, %d p solves, %d p iterations" % (tc, len(ic), sum(ic)))
+print("  gpuIcoFoam %8.2f s, %d p solves, %d p iterations" % (tg, len(ig), sum(ig)))
+
+for name in ("U", "p", "phi"):
+    t1, a = field(cpu, name)
+    t2, b = field(gpu, name)
+    if a is None or b is None or a.shape != b.shape or t1 != t2:
+        print("  %-4s cannot compare (time %s vs %s)" % (name, t1, t2))
+        continue
+    diff = np.linalg.norm(a - b)/max(np.linalg.norm(a), 1e-300)
+    print("  %-4s relative L2 difference at t = %s: %.3g" % (name, t1, diff))
+EOF
+done
+
+
+#------------------------------------------------------------------------------

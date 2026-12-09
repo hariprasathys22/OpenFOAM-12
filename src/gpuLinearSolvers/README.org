@@ -143,6 +143,45 @@ Cavity, 1M cells, Re 1000, Co 0.45 (one CPU core for comparison):
 The GPU assembly takes about 5 ms per step (1% of the GPU time); the step
 time is now dominated by the linear solvers.
 
+** gpuSolidificationFoam: GPU solidification phase of a casting run
+
+=gpuSolidificationFoam= (=applications/gpuSolidificationFoam=) runs the
+solidification phase of a =foamMultiRun= casting case on the GPU: an
+=incompressibleVoFEnergy= region (metal and air temperatures =T= and
+=T.<phase2>=, =tabulatedSolidificationMelting= latent heat, flow frozen after
+=fillingTime=) coupled by =coupledTemperature= to a =solid= mould region.
+Run the filling phase with =foamMultiRun=, then continue from a written time
+at or after =fillingTime= with
+#+begin_src sh
+    gpuSolidificationFoam            # in the case directory, same set-up
+#+end_src
+
+The region solvers are constructed as by =foamMultiRun=, so the fields,
+boundary conditions and output are the same. The time-independent
+coefficients (Laplacian coefficients with =kappa*faceMin(alpha)=, the
+interface exchange =hInterface*|grad(alpha)|=, coupling coefficients) are
+computed by OpenFOAM on the host; the temperature and solid energy equations
+are assembled and solved on the GPU in the =foamMultiRun= sequence
+(=nEnergyCorrectors= x [fluid: =nTemperatureCorrectors= x (=T=, =T.air=),
+fix-ups, coupled boundary update; solid: =e=, =T = e/Cv=]), including the
+linearised latent heat source and the diffusion-number time step. Fields are
+copied to the host only to be written. The =TFinal=, =T.<phase2>Final= and
+=eFinal= solver entries take the =GPUPBiCGStab=/=GPUPCG= controls.
+
+Supported (anything else is a fatal error at start-up): serial, static
+meshes, =nOuterCorrectors 1=, Euler, =Gauss linear uncorrected= Laplacians;
+fluid =T= =fixedValue=, =uniformFixedValue=, =zeroGradient=, =inletOutlet=
+(zero flux), =coupledTemperature=; solid =fixedValue=, =coupledTemperature=
+on conformal patches (no =qs=, =qr=, thickness layers); isotropic
+=constSolidThermo=; =bound= fvConstraints (the run stops if one would act).
+
+Validation (=demons= casting case, 53k + 86k cells, forced solidification,
+62 steps with latent heat active): =foamMultiRun= and =gpuSolidificationFoam=
+with the same GPU linear solvers (double precision, tolerance 1e-12) give
+identical iteration counts and time steps, and =T=, =T.air=, mould =T=,
+=alpha.metal.solid=, =Tmix= and =rho= agree to 1e-15 relative L2
+(round-off).
+
 ** Regression tests
 
 =test/gpuRegression= builds the pitzDaily case on the standard (x1, 12k

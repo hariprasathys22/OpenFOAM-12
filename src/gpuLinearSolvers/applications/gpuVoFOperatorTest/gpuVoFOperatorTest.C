@@ -50,7 +50,9 @@ Description
 
 #include "gpuVoFSystem.H"
 #include "gpuLduSystem.H"
+#include "gpuSolverControls.H"
 
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -242,6 +244,13 @@ int main(int argc, char *argv[])
         "scalar",
         "maximum relative difference to pass (default 1e-12)"
     );
+    argList::addOption
+    (
+        "mulesTolerance",
+        "scalar",
+        "maximum relative difference of the alpha time step to pass, which"
+        " includes the difference of the linear solvers (default 1e-10)"
+    );
 
     #include "setRootCase.H"
     #include "createTime.H"
@@ -250,6 +259,11 @@ int main(int argc, char *argv[])
     (
         "tolerance",
         1e-12
+    );
+    const scalar mulesTolerance = args.optionLookupOrDefault<scalar>
+    (
+        "mulesTolerance",
+        1e-10
     );
 
     // Create the region meshes and solvers as foamMultiRun
@@ -385,9 +399,51 @@ int main(int argc, char *argv[])
     std::vector<scalar> gradAlpha(3*n), K_gpu(n), nHatf_gpu(nAll);
     std::vector<scalar> stf(nAll), alphaPhi(nAll);
 
+    // GPU results of the alpha time step
+    const label nb = bCells.size();
+    std::vector<scalar> alpha_gpu(n), alphab_gpu(nb), alphaPhi1_gpu(nAll);
+    std::vector<scalar> K1_gpu(n), nHatf1_gpu(nAll);
+    gpuLinearSolvers::Result predictorResult = {0, 0, 0, 0, false};
+
+    const dictionary& alphaControls =
+        mesh.solution().solverDict(alpha1.name());
+    const label nAlphaCorr = alphaControls.lookup<label>("nAlphaCorr");
+    const label nLimiterIter = alphaControls.lookup<label>("nLimiterIter");
+
+    if
+    (
+        alphaControls.lookup<label>("nAlphaSubCycles") != 1
+     || !alphaControls.lookupOrDefault<Switch>("MULESCorr", false)
+     || alphaControls.lookupOrDefault<Switch>("alphaApplyPrevCorr", false)
+     || alphaControls.lookupOrDefault<scalar>("extremaCoeff", 0) != 0
+     || alphaControls.lookupOrDefault<scalar>("smoothLimiter", 0) != 0
+     || word(mesh.schemes().ddt("ddt(alpha)")) != "Euler"
+    )
+    {
+        FatalErrorInFunction
+            << "Only Euler, MULESCorr yes, nAlphaSubCycles 1 without"
+            << " alphaApplyPrevCorr, extremaCoeff and smoothLimiter are"
+            << " supported" << exit(FatalError);
+    }
+
+    const gpuLinearSolvers::Controls predictorControls
+    (
+        gpuSolverControls
+        (
+            alphaControls,
+            alpha1.name(),
+            gpuLinearSolvers::Method::PBiCGStab
+        )
+    );
+
+    const word startTime(runTime.name());
+
+    std::unique_ptr<gpuLinearSolvers::VoFSystem> gpuPtr;
+
     try
     {
-        gpuLinearSolvers::VoFSystem gpu(gm);
+        gpuPtr.reset(new gpuLinearSolvers::VoFSystem(gm));
+        gpuLinearSolvers::VoFSystem& gpu = *gpuPtr;
 
         gpu.setAlpha
         (
@@ -415,6 +471,39 @@ int main(int argc, char *argv[])
         gpu.getNHatf(nHatf_gpu.data());
         gpu.getSurfaceTensionForce(stf.data());
         gpu.getAlphaPhi(alphaPhi.data());
+
+        // Alpha time step: the fixed values of alpha1 are those of the new
+        // time, as set by updateCoeffs in the alpha1Eqn construction
+        gpu.storeAlphaOld();
+
+        runTime++;
+
+        volScalarField::Boundary& alpha1Bf =
+            const_cast<volScalarField&>(alpha1).boundaryFieldRef();
+        forAll(patches, i)
+        {
+            fvPatchScalarField& pf = alpha1Bf[patches[i]];
+            if (isA<fixedValueFvPatchScalarField>(pf))
+            {
+                pf.updateCoeffs();
+            }
+        }
+        gpu.setAlphaFixedValues(boundaryValues(alpha1, patches).data());
+
+        predictorResult = gpu.alphaPredictor
+        (
+            runTime.deltaTValue(),
+            cAlpha,
+            deltaN,
+            nAlphaCorr,
+            nLimiterIter,
+            predictorControls
+        );
+
+        gpu.getAlpha(alpha_gpu.data(), alphab_gpu.data());
+        gpu.getAlphaPhi1(alphaPhi1_gpu.data());
+        gpu.getK(K1_gpu.data());
+        gpu.getNHatf(nHatf1_gpu.data());
     }
     catch (const std::exception& e)
     {
@@ -423,7 +512,7 @@ int main(int argc, char *argv[])
             << exit(FatalError);
     }
 
-    Info<< "Time = " << runTime.name() << ", alpha range "
+    Info<< "Time = " << startTime << ", alpha range "
         << gMin(alpha1.primitiveField()) << " .. "
         << gMax(alpha1.primitiveField()) << ", deltaN " << deltaN
         << ", sigma " << sigma << ", cAlpha " << cAlpha << nl << endl;
@@ -480,7 +569,127 @@ int main(int argc, char *argv[])
         << ": largest relative difference " << worst
         << " (tolerance " << tolerance << ")" << nl << endl;
 
-    return worst <= tolerance ? 0 : 1;
+    // OpenFOAM alpha time step: incompressibleVoFEnergy::prePredictor
+    // (twoPhaseSolver::alphaPredictor, mixture.correct and rhoPhi)
+    Info<< "Alpha time step to " << runTime.name() << ", deltaT "
+        << runTime.deltaTValue() << nl << endl;
+
+    solvers[fluidi].prePredictor();
+
+    Info<< nl << "GPU predictor solve: initial residual "
+        << predictorResult.initialResidual << ", final residual "
+        << predictorResult.finalResidual << ", iterations "
+        << predictorResult.nIterations << nl << endl;
+
+    scalar worstMules = 0;
+
+    // alpha1 differs by the linear solver tolerance, which the interface
+    // normal amplifies where |grad(alpha)| ~ deltaN: nHatf and K of the step
+    // are reported only. The interface operators are checked on the
+    // OpenFOAM alpha1 of the new time instead.
+    Info<< "MULES alpha time step (nAlphaCorr " << nAlphaCorr
+        << ", nLimiterIter " << nLimiterIter << ")" << endl;
+    worstMules = max
+    (
+        worstMules,
+        compare
+        (
+            "alpha1",
+            alpha1.primitiveField().begin(),
+            alpha_gpu.data(),
+            n
+        )
+    );
+    {
+        const std::vector<scalar> ref(boundaryValues(alpha1, patches));
+        worstMules = max
+        (
+            worstMules,
+            compare("alpha1 boundary", ref.data(), alphab_gpu.data(), nb)
+        );
+    }
+    {
+        const surfaceScalarField& alphaPhi1 =
+            mesh.lookupObject<surfaceScalarField>
+            (
+                IOobject::groupName("alphaPhi", phases[0])
+            );
+        const std::vector<scalar> ref(allFaces(alphaPhi1, patches));
+        worstMules = max
+        (
+            worstMules,
+            compare("alphaPhi1", ref.data(), alphaPhi1_gpu.data(), nAll)
+        );
+    }
+
+    Info<< "  (not checked)" << endl;
+    {
+        const std::vector<scalar> ref(allFaces(nHatf, patches));
+        compare("nHatf", ref.data(), nHatf1_gpu.data(), nAll);
+    }
+    compare("K", K.primitiveField().begin(), K1_gpu.data(), n);
+
+    Info<< nl << (worstMules <= mulesTolerance ? "PASSED" : "FAILED")
+        << ": largest relative difference " << worstMules
+        << " (tolerance " << mulesTolerance << ")" << nl << endl;
+
+    // Interface of the OpenFOAM alpha1 of the new time
+    scalar worstInterface = 0;
+    try
+    {
+        gpuLinearSolvers::VoFSystem& gpu = *gpuPtr;
+
+        gpu.setAlpha
+        (
+            alpha1.primitiveField().begin(),
+            boundaryValues(alpha1, patches).data()
+        );
+        {
+            const ScalarBc bc(alpha1, patches);
+            gpu.setAlphaBoundary
+            (
+                bc.types.data(),
+                bc.valueFraction.data(),
+                bc.refValue.data(),
+                bc.refGrad.data()
+            );
+        }
+        gpu.correctInterface(deltaN);
+        gpu.getK(K1_gpu.data());
+        gpu.getNHatf(nHatf1_gpu.data());
+    }
+    catch (const std::exception& e)
+    {
+        FatalErrorInFunction
+            << "GPU operator evaluation failed:" << nl << "    " << e.what()
+            << exit(FatalError);
+    }
+
+    Info<< "Interface properties of the new OpenFOAM alpha1" << endl;
+    {
+        const std::vector<scalar> ref(allFaces(nHatf, patches));
+        worstInterface = max
+        (
+            worstInterface,
+            compare("nHatf", ref.data(), nHatf1_gpu.data(), nAll)
+        );
+    }
+    worstInterface = max
+    (
+        worstInterface,
+        compare("K", K.primitiveField().begin(), K1_gpu.data(), n)
+    );
+
+    Info<< nl << (worstInterface <= tolerance ? "PASSED" : "FAILED")
+        << ": largest relative difference " << worstInterface
+        << " (tolerance " << tolerance << ")" << nl << endl;
+
+    const bool passed =
+        worst <= tolerance
+     && worstMules <= mulesTolerance
+     && worstInterface <= tolerance;
+
+    return passed ? 0 : 1;
 }
 
 

@@ -37,6 +37,8 @@ Description
       - surfaceTensionForce = interpolate(sigma*K)*snGrad(alpha)
       - the compressive alpha flux
         fvc::flux(phi, alpha, Gauss interfaceCompression vanLeer cAlpha)
+      - the alpha time step of twoPhaseSolver::alphaSolve with MULESCorr:
+        implicit upwind predictor and the limited MULES corrections
 
     Faces are numbered internal faces first, followed by the faces of all
     non-empty patches. Vectors are passed as interleaved (x y z) triplets.
@@ -50,6 +52,8 @@ SourceFiles
 
 #ifndef gpuVoFSystem_H
 #define gpuVoFSystem_H
+
+#include "gpuLduSystem.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -162,6 +166,29 @@ public:
         //  (vanLeer, cAlpha) of all faces
         void alphaFlux(const double cAlpha);
 
+        //- Set the values of the fixedValue faces of alpha1 for the current
+        //  time (nBoundaryFaces values; only the fixedValue faces are used)
+        void setAlphaFixedValues(const double* alphab);
+
+        //- Store alpha1 as the old-time value (start of a time step)
+        void storeAlphaOld();
+
+        //- twoPhaseSolver::alphaSolve with MULESCorr, Euler and no sources:
+        //  implicit upwind predictor, then nAlphaCorr MULES corrections of
+        //  the interfaceCompression flux limited with nLimiterIter
+        //  iterations, updating alpha1, alpha2, alphaPhi1, alphaPhi2 and the
+        //  interface. The mixed faces of alpha1 are inletOutlet.
+        //  Returns the result of the predictor solve.
+        Result alphaPredictor
+        (
+            const double deltaT,
+            const double cAlpha,
+            const double deltaN,
+            const int nAlphaCorr,
+            const int nLimiterIter,
+            const Controls& predictorControls
+        );
+
 
     // Results (host arrays)
 
@@ -174,6 +201,12 @@ public:
         void getSurfaceTensionForce(double* stf) const;
 
         void getAlphaPhi(double* alphaPhi) const;
+
+        //- alpha1 of the cells and boundary faces
+        void getAlpha(double* alpha, double* alphab) const;
+
+        //- alphaPhi1 of all faces after alphaPredictor
+        void getAlphaPhi1(double* alphaPhi1) const;
 };
 
 

@@ -29,6 +29,7 @@ License
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -569,6 +570,581 @@ __global__ void alphaFluxKernel
     }
 }
 
+
+// * * * * * * * * * * * * * * * * MULES kernels * * * * * * * * * * * * * * //
+
+// OpenFOAM double precision constants (doubleScalar.H), evaluated on the
+// host as OpenFOAM: rootVSmall = sqrt(vSmall), small*small
+const double ofVSmall = std::numeric_limits<double>::min();
+const double ofSmall = std::numeric_limits<double>::epsilon();
+
+
+//- inletOutletFvPatchField::updateCoeffs: valueFraction = neg(phi) of the
+//  mixed faces
+__global__ void inletOutletKernel
+(
+    const int nb,
+    const int nf,
+    const int* __restrict__ type,
+    const double* __restrict__ phi,
+    double* __restrict__ vf
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        if (type[b] == bcMixed)
+        {
+            vf[b] = (phi[nf + b] < 0) ? 1 : 0;
+        }
+    }
+}
+
+
+//- fvPatchField::evaluate of the boundary values of a scalar field:
+//  fixedValue: the fixed value, zeroGradient: the internal value,
+//  mixed: vf*refValue + (1 - vf)*(internal + refGrad/deltaCoeffs)
+__global__ void evaluateKernel
+(
+    const int nb,
+    const int* __restrict__ bCells,
+    const double* __restrict__ bDC,
+    const BcView bc,
+    const double* __restrict__ fixedValues,
+    const double* __restrict__ v,
+    double* __restrict__ vb
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const int t = bc.type[b];
+        const double vi = v[bCells[b]];
+
+        if (t == bcFixedValue)
+        {
+            vb[b] = fixedValues[b];
+        }
+        else if (t == bcMixed)
+        {
+            const double f = bc.valueFraction[b];
+            vb[b] = f*bc.refValue[b] + (1.0 - f)*(vi + bc.refGrad[b]/bDC[b]);
+        }
+        else
+        {
+            vb[b] = vi;
+        }
+    }
+}
+
+
+//- Off-diagonal coefficients of the upwind fvmDiv(phi, alpha)
+//  (gaussConvectionScheme::fvmDiv with upwind weights pos0(phi))
+__global__ void upwindFaceKernel
+(
+    const int nf,
+    const double* __restrict__ phi,
+    double* __restrict__ upper,
+    double* __restrict__ lower
+)
+{
+    GRID_STRIDE(f, nf)
+    {
+        const double l = (-pos0Of(phi[f]))*phi[f];
+        lower[f] = l;
+        upper[f] = l + phi[f];
+    }
+}
+
+
+//- Boundary coefficients of the upwind fvmDiv(phi, alpha):
+//  internalCoeffs = phi*valueInternalCoeffs,
+//  boundaryCoeffs = -phi*valueBoundaryCoeffs
+__global__ void upwindBoundaryKernel
+(
+    const int nb,
+    const int nf,
+    const double* __restrict__ phi,
+    const double* __restrict__ bDC,
+    const BcView bc,
+    const double* __restrict__ vb,
+    double* __restrict__ ic,
+    double* __restrict__ bcoeff
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const int t = bc.type[b];
+        const double pf = phi[nf + b];
+
+        double vic, vbc;
+
+        if (t == bcFixedValue)
+        {
+            vic = 0;
+            vbc = vb[b];
+        }
+        else if (t == bcMixed)
+        {
+            const double f = bc.valueFraction[b];
+            vic = 1.0 - f;
+            vbc = f*bc.refValue[b] + (1.0 - f)*bc.refGrad[b]/bDC[b];
+        }
+        else
+        {
+            vic = 1;
+            vbc = 0;
+        }
+
+        ic[b] = pf*vic;
+        bcoeff[b] = (-pf)*vbc;
+    }
+}
+
+
+//- Diagonal and source of ddt(alpha) + div(phi, alpha) (Euler, upwind)
+//  including the boundary contributions in the order of
+//  fvMatrix::addBoundaryDiag and addBoundarySource
+__global__ void upwindCellKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const double* __restrict__ upper,
+    const double* __restrict__ lower,
+    const double* __restrict__ ic,
+    const double* __restrict__ bcoeff,
+    const double* __restrict__ V,
+    const double* __restrict__ alpha0,
+    const double rDeltaT,
+    double* __restrict__ diag,
+    double* __restrict__ source
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        // lduMatrix::negSumDiag of the convection matrix
+        double dDiv = 0;
+        int k = cellFacePtr[c];
+        const int kEnd = cellFacePtr[c + 1];
+
+        for (; k < kEnd; k++)
+        {
+            const int code = cellFace[k];
+            if (faceOf(code) >= nf) break;
+
+            if (code >= 0)
+            {
+                dDiv -= lower[code];
+            }
+            else
+            {
+                dDiv -= upper[~code];
+            }
+        }
+
+        // EulerDdtScheme::fvmDdt + convection
+        double d = rDeltaT*V[c] + dDiv;
+        double s = (rDeltaT*alpha0[c])*V[c];
+
+        for (; k < kEnd; k++)
+        {
+            const int b = cellFace[k] - nf;
+            d += ic[b];
+            s += bcoeff[b];
+        }
+
+        diag[c] = d;
+        source[c] = s;
+    }
+}
+
+
+//- fvMatrix::flux of the upwind matrix: faceH on the internal faces,
+//  internalCoeffs*psi - boundaryCoeffs on the boundary faces
+__global__ void matrixFluxKernel
+(
+    const int nAll,
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const int* __restrict__ bCells,
+    const double* __restrict__ upper,
+    const double* __restrict__ lower,
+    const double* __restrict__ ic,
+    const double* __restrict__ bcoeff,
+    const double* __restrict__ psi,
+    double* __restrict__ flux
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        if (f < nf)
+        {
+            flux[f] = upper[f]*psi[nei[f]] - lower[f]*psi[own[f]];
+        }
+        else
+        {
+            const int b = f - nf;
+            flux[f] = ic[b]*psi[bCells[b]] - bcoeff[b];
+        }
+    }
+}
+
+
+//- c = a - b
+__global__ void subtractKernel
+(
+    const int n,
+    const double* __restrict__ a,
+    const double* __restrict__ b,
+    double* __restrict__ c
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        c[i] = a[i] - b[i];
+    }
+}
+
+
+//- a += s*b, s = 1 exactly as a += b
+__global__ void addScaledKernel
+(
+    const int n,
+    const double s,
+    const double* __restrict__ b,
+    double* __restrict__ a
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        a[i] += (s == 1.0 ? b[i] : s*b[i]);
+    }
+}
+
+
+//- alpha2 = 1 - alpha1 (cells or boundary values)
+__global__ void oneMinusKernel
+(
+    const int n,
+    const double* __restrict__ a,
+    double* __restrict__ b
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        b[i] = 1 - a[i];
+    }
+}
+
+
+//- MULES::limiterCorr set-up with rho = 1, Sp = Su = 0, psiMin = 0,
+//  psiMax = 1: local extrema (with the boundary values of the patches that
+//  fix the value) and the sums of the positive and negative corrections,
+//  converted to the allowed in- and outflows
+__global__ void limiterSetupKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const BcView bc,
+    const double* __restrict__ V,
+    const double* __restrict__ psi,
+    const double* __restrict__ psib,
+    const double* __restrict__ phiCorr,
+    const double rDeltaT,
+    double* __restrict__ psiMaxn,
+    double* __restrict__ psiMinn,
+    double* __restrict__ sumPhip,
+    double* __restrict__ mSumPhim
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double pMax = 0, pMin = 1, sp = 0, sm = 0;
+
+        for (int k = cellFacePtr[c]; k < cellFacePtr[c + 1]; k++)
+        {
+            const int code = cellFace[k];
+            const int f = faceOf(code);
+            const double pc = phiCorr[f];
+
+            if (f < nf)
+            {
+                const double other = psi[code >= 0 ? nei[f] : own[f]];
+                pMax = fmax(pMax, other);
+                pMin = fmin(pMin, other);
+
+                if (code >= 0)
+                {
+                    if (pc > 0) sp += pc; else sm -= pc;
+                }
+                else
+                {
+                    if (pc > 0) sm += pc; else sp -= pc;
+                }
+            }
+            else
+            {
+                const int b = f - nf;
+                if (bc.type[b] != static_cast<int>(VoFBc::zeroGradient))
+                {
+                    pMax = fmax(pMax, psib[b]);
+                    pMin = fmin(pMin, psib[b]);
+                }
+
+                if (pc > 0) sp += pc; else sm -= pc;
+            }
+        }
+
+        pMax = fmin(pMax, 1.0);
+        pMin = fmax(pMin, 0.0);
+
+        const double p = psi[c];
+
+        psiMaxn[c] = V[c]*(rDeltaT*pMax - p*rDeltaT);
+        psiMinn[c] = V[c]*((-(rDeltaT*pMin)) + p*rDeltaT);
+        sumPhip[c] = sp;
+        mSumPhim[c] = sm;
+    }
+}
+
+
+//- MULES::limiterCorr: cell limiters lambdam, lambdap from the limited
+//  correction sums
+__global__ void limiterCellKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const double* __restrict__ lambda,
+    const double* __restrict__ phiCorr,
+    const double* __restrict__ psiMaxn,
+    const double* __restrict__ psiMinn,
+    const double* __restrict__ sumPhip,
+    const double* __restrict__ mSumPhim,
+    const double rootVSmall,
+    double* __restrict__ lambdam,
+    double* __restrict__ lambdap
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double slp = 0, mslm = 0;
+
+        for (int k = cellFacePtr[c]; k < cellFacePtr[c + 1]; k++)
+        {
+            const int code = cellFace[k];
+            const int f = faceOf(code);
+            const double lpc = lambda[f]*phiCorr[f];
+
+            if (code >= 0)
+            {
+                if (lpc > 0) slp += lpc; else mslm -= lpc;
+            }
+            else
+            {
+                if (lpc > 0) mslm += lpc; else slp -= lpc;
+            }
+        }
+
+        lambdam[c] = fmax
+        (
+            fmin((slp + psiMaxn[c])/(mSumPhim[c] + rootVSmall), 1.0),
+            0.0
+        );
+        lambdap[c] = fmax
+        (
+            fmin((mslm + psiMinn[c])/(sumPhip[c] + rootVSmall), 1.0),
+            0.0
+        );
+    }
+}
+
+
+//- MULES::limiterCorr: face limiter update. On non-coupled boundary faces
+//  only outlet faces (phi + phiCorr > small^2) are limited.
+__global__ void limiterFaceKernel
+(
+    const int nAll,
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const int* __restrict__ bCells,
+    const double* __restrict__ phi,
+    const double* __restrict__ phiCorr,
+    const double* __restrict__ lambdam,
+    const double* __restrict__ lambdap,
+    const double smallSqr,
+    double* __restrict__ lambda
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        const double pc = phiCorr[f];
+
+        if (f < nf)
+        {
+            if (pc > 0)
+            {
+                lambda[f] =
+                    fmin(lambda[f], fmin(lambdap[own[f]], lambdam[nei[f]]));
+            }
+            else
+            {
+                lambda[f] =
+                    fmin(lambda[f], fmin(lambdam[own[f]], lambdap[nei[f]]));
+            }
+        }
+        else if ((phi[f] + pc) > smallSqr)
+        {
+            const int c = bCells[f - nf];
+            lambda[f] = fmin(lambda[f], pc > 0 ? lambdap[c] : lambdam[c]);
+        }
+    }
+}
+
+
+__global__ void multiplyKernel
+(
+    const int n,
+    const double* __restrict__ b,
+    double* __restrict__ a
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        a[i] *= b[i];
+    }
+}
+
+
+__global__ void fillKernel(const int n, const double v, double* __restrict__ a)
+{
+    GRID_STRIDE(i, n)
+    {
+        a[i] = v;
+    }
+}
+
+
+//- MULES::correct with rho = 1, Sp = Su = 0:
+//  psi = (psi*rDeltaT - surfaceIntegrate(phiCorr))/rDeltaT
+__global__ void mulesCorrectKernel
+(
+    const int n,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const double* __restrict__ V,
+    const double* __restrict__ phiCorr,
+    const double rDeltaT,
+    double* __restrict__ psi
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double s = 0;
+
+        for (int k = cellFacePtr[c]; k < cellFacePtr[c + 1]; k++)
+        {
+            const int code = cellFace[k];
+            if (code >= 0)
+            {
+                s += phiCorr[code];
+            }
+            else
+            {
+                s -= phiCorr[~code];
+            }
+        }
+
+        psi[c] = (psi[c]*rDeltaT - s/V[c])/rDeltaT;
+    }
+}
+
+
+//- alpha1 = 0.5*alpha1 + 0.5*alpha10 of the cells
+__global__ void averageKernel
+(
+    const int n,
+    const double* __restrict__ a0,
+    double* __restrict__ a
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        a[i] = 0.5*a[i] + 0.5*a0[i];
+    }
+}
+
+
+//- Boundary values of alpha1 = 0.5*alpha1 + 0.5*alpha10: fixedValue faces
+//  are not assigned, inletOutlet faces assign vf*refValue + (1 - vf)*value
+__global__ void averageBoundaryKernel
+(
+    const int nb,
+    const BcView bc,
+    const double* __restrict__ a0,
+    double* __restrict__ a
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const int t = bc.type[b];
+        const double v = 0.5*a[b] + 0.5*a0[b];
+
+        if (t == bcMixed)
+        {
+            const double f = bc.valueFraction[b];
+            a[b] = f*bc.refValue[b] + (1 - f)*v;
+        }
+        else if (t != bcFixedValue)
+        {
+            a[b] = v;
+        }
+    }
+}
+
+
+//- fixedValue updateCoeffs: assign the fixed values of the current time
+__global__ void setFixedKernel
+(
+    const int nb,
+    const int* __restrict__ type,
+    const double* __restrict__ fixedValues,
+    double* __restrict__ vb
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        if (type[b] == bcFixedValue)
+        {
+            vb[b] = fixedValues[b];
+        }
+    }
+}
+
+
+void copyDevice(DevArray<double>& dst, const DevArray<double>& src)
+{
+    dst.resize(src.size());
+    if (src.size())
+    {
+        GPU_CHECK
+        (
+            cudaMemcpy
+            (
+                dst.get(), src.get(), src.size()*sizeof(double),
+                cudaMemcpyDeviceToDevice
+            )
+        );
+    }
+}
+
 } // End anonymous namespace
 
 
@@ -613,10 +1189,93 @@ struct VoFSystem::Impl
     // Alpha transport
     DevArray<double> alphaPhi;
 
+    // MULES alpha predictor
+    DevArray<double> alpha0, alphaFixed, alpha10, alpha10b, alpha2, alpha2b;
+    DevArray<double> upper, lower, ic, bcoeff, diag, source;
+    DevArray<double> alphaPhi1, alphaPhi2, corr, lambda;
+    DevArray<double> psiMaxn, psiMinn, sumPhip, mSumPhim, lambdam, lambdap;
+    LduSystem alphaEqn;
+
 
     int grid(const int size) const
     {
         return std::max(1, std::min((size + blockSize - 1)/blockSize, maxGrid));
+    }
+
+    //- fvPatchField::evaluate of the alpha1 boundary values
+    void evaluateAlpha()
+    {
+        evaluateKernel<<<grid(nb), blockSize>>>
+        (
+            nb, bCells.get(), bDC.get(), alphaBc(), alphaFixed.get(),
+            alpha.get(), alphab.get()
+        );
+        GPU_CHECK_LAUNCH();
+    }
+
+    //- alpha2 = 1 - alpha1, alphaPhi2 = phi - alphaPhi1
+    void updatePhase2()
+    {
+        oneMinusKernel<<<grid(n), blockSize>>>(n, alpha.get(), alpha2.get());
+        oneMinusKernel<<<grid(nb), blockSize>>>
+        (
+            nb, alphab.get(), alpha2b.get()
+        );
+        subtractKernel<<<grid(nAll), blockSize>>>
+        (
+            nAll, phi.get(), alphaPhi1.get(), alphaPhi2.get()
+        );
+        GPU_CHECK_LAUNCH();
+    }
+
+    //- MULES::limitCorr and MULES::correct of alpha1 with the unlimited flux
+    //  Un = alphaPhi and the correction corr (rho = 1, no sources, bounds
+    //  [0, 1])
+    void mulesCorrect(const double rDeltaT, const int nLimiterIter)
+    {
+        fillKernel<<<grid(nAll), blockSize>>>(nAll, 1.0, lambda.get());
+
+        limiterSetupKernel<<<grid(n), blockSize>>>
+        (
+            n, nf, cellFacePtr.get(), cellFace.get(), own.get(), nei.get(),
+            alphaBc(), V.get(), alpha.get(), alphab.get(), corr.get(),
+            rDeltaT, psiMaxn.get(), psiMinn.get(), sumPhip.get(),
+            mSumPhim.get()
+        );
+
+        const double rootVSmall = std::sqrt(ofVSmall);
+        const double smallSqr = ofSmall*ofSmall;
+
+        for (int j = 0; j < nLimiterIter; j++)
+        {
+            limiterCellKernel<<<grid(n), blockSize>>>
+            (
+                n, nf, cellFacePtr.get(), cellFace.get(), lambda.get(),
+                corr.get(), psiMaxn.get(), psiMinn.get(), sumPhip.get(),
+                mSumPhim.get(), rootVSmall, lambdam.get(), lambdap.get()
+            );
+
+            limiterFaceKernel<<<grid(nAll), blockSize>>>
+            (
+                nAll, nf, own.get(), nei.get(), bCells.get(), alphaPhi.get(),
+                corr.get(), lambdam.get(), lambdap.get(), smallSqr,
+                lambda.get()
+            );
+        }
+
+        multiplyKernel<<<grid(nAll), blockSize>>>
+        (
+            nAll, lambda.get(), corr.get()
+        );
+
+        mulesCorrectKernel<<<grid(n), blockSize>>>
+        (
+            n, cellFacePtr.get(), cellFace.get(), V.get(), corr.get(),
+            rDeltaT, alpha.get()
+        );
+        GPU_CHECK_LAUNCH();
+
+        evaluateAlpha();
     }
 
     //- Gauss linear gradient of the cells and boundary faces of v
@@ -752,6 +1411,29 @@ VoFSystem::VoFSystem(const VoFMesh& m)
     d.K.resize(d.n);
     d.stf.resize(d.nAll);
     d.alphaPhi.resize(d.nAll);
+
+    for (DevArray<double>* a : {&d.alpha0, &d.alpha10, &d.alpha2, &d.diag,
+        &d.source, &d.psiMaxn, &d.psiMinn, &d.sumPhip, &d.mSumPhim,
+        &d.lambdam, &d.lambdap})
+    {
+        a->resize(d.n);
+    }
+    for (DevArray<double>* a : {&d.alphaFixed, &d.alpha10b, &d.alpha2b,
+        &d.ic, &d.bcoeff})
+    {
+        a->resize(d.nb);
+    }
+    for (DevArray<double>* a : {&d.upper, &d.lower})
+    {
+        a->resize(d.nf);
+    }
+    for (DevArray<double>* a : {&d.alphaPhi1, &d.alphaPhi2, &d.corr,
+        &d.lambda})
+    {
+        a->resize(d.nAll);
+    }
+
+    d.alphaEqn.setAddressing(d.n, d.nf, m.owner, m.neighbour);
 }
 
 
@@ -770,6 +1452,7 @@ void VoFSystem::setAlpha(const double* alpha, const double* alphab)
     Impl& d = *impl_;
     d.alpha.upload(alpha, d.n);
     d.alphab.upload(alphab, d.nb);
+    copyDevice(d.alphaFixed, d.alphab);
 }
 
 
@@ -901,6 +1584,146 @@ void VoFSystem::getSurfaceTensionForce(double* stf) const
 void VoFSystem::getAlphaPhi(double* alphaPhi) const
 {
     impl_->alphaPhi.download(alphaPhi);
+}
+
+
+void VoFSystem::setAlphaFixedValues(const double* alphab)
+{
+    Impl& d = *impl_;
+    d.alphaFixed.upload(alphab, d.nb);
+}
+
+
+void VoFSystem::storeAlphaOld()
+{
+    Impl& d = *impl_;
+    copyDevice(d.alpha0, d.alpha);
+}
+
+
+Result VoFSystem::alphaPredictor
+(
+    const double deltaT,
+    const double cAlpha,
+    const double deltaN,
+    const int nAlphaCorr,
+    const int nLimiterIter,
+    const Controls& predictorControls
+)
+{
+    Impl& d = *impl_;
+    const int n = d.n, nf = d.nf, nb = d.nb, nAll = d.nAll;
+
+    const double rDeltaT = 1.0/deltaT;
+
+    // fvMatrix construction: updateCoeffs of the alpha1 boundary conditions
+    inletOutletKernel<<<d.grid(nb), blockSize>>>
+    (
+        nb, nf, d.alphaBcType.get(), d.phi.get(), d.alphaBcVf.get()
+    );
+    setFixedKernel<<<d.grid(nb), blockSize>>>
+    (
+        nb, d.alphaBcType.get(), d.alphaFixed.get(), d.alphab.get()
+    );
+
+    // Euler fvmDdt(alpha1) + upwind fvmDiv(phi, alpha1)
+    upwindFaceKernel<<<d.grid(nf), blockSize>>>
+    (
+        nf, d.phi.get(), d.upper.get(), d.lower.get()
+    );
+    upwindBoundaryKernel<<<d.grid(nb), blockSize>>>
+    (
+        nb, nf, d.phi.get(), d.bDC.get(), d.alphaBc(), d.alphab.get(),
+        d.ic.get(), d.bcoeff.get()
+    );
+    upwindCellKernel<<<d.grid(n), blockSize>>>
+    (
+        n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.upper.get(),
+        d.lower.get(), d.ic.get(), d.bcoeff.get(), d.V.get(),
+        d.alpha0.get(), rDeltaT, d.diag.get(), d.source.get()
+    );
+    GPU_CHECK_LAUNCH();
+
+    d.alphaEqn.setCoeffs(d.diag.get(), d.upper.get(), d.lower.get(), true);
+
+    const Result res = d.alphaEqn.solve
+    (
+        Method::PBiCGStab, d.alpha.get(), d.source.get(), predictorControls,
+        true
+    );
+
+    d.evaluateAlpha();
+
+    // alphaPhi1 = alpha1Eqn.flux()
+    matrixFluxKernel<<<d.grid(nAll), blockSize>>>
+    (
+        nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(), d.upper.get(),
+        d.lower.get(), d.ic.get(), d.bcoeff.get(), d.alpha.get(),
+        d.alphaPhi1.get()
+    );
+    GPU_CHECK_LAUNCH();
+
+    d.updatePhase2();
+    correctInterface(deltaN);
+
+    for (int aCorr = 0; aCorr < nAlphaCorr; aCorr++)
+    {
+        // Unlimited compressive flux Un in alphaPhi
+        alphaFlux(cAlpha);
+
+        subtractKernel<<<d.grid(nAll), blockSize>>>
+        (
+            nAll, d.alphaPhi.get(), d.alphaPhi1.get(), d.corr.get()
+        );
+        GPU_CHECK_LAUNCH();
+
+        copyDevice(d.alpha10, d.alpha);
+        copyDevice(d.alpha10b, d.alphab);
+
+        d.mulesCorrect(rDeltaT, nLimiterIter);
+
+        if (aCorr == 0)
+        {
+            addScaledKernel<<<d.grid(nAll), blockSize>>>
+            (
+                nAll, 1.0, d.corr.get(), d.alphaPhi1.get()
+            );
+        }
+        else
+        {
+            averageKernel<<<d.grid(n), blockSize>>>
+            (
+                n, d.alpha10.get(), d.alpha.get()
+            );
+            averageBoundaryKernel<<<d.grid(nb), blockSize>>>
+            (
+                nb, d.alphaBc(), d.alpha10b.get(), d.alphab.get()
+            );
+            addScaledKernel<<<d.grid(nAll), blockSize>>>
+            (
+                nAll, 0.5, d.corr.get(), d.alphaPhi1.get()
+            );
+        }
+        GPU_CHECK_LAUNCH();
+
+        d.updatePhase2();
+        correctInterface(deltaN);
+    }
+
+    return res;
+}
+
+
+void VoFSystem::getAlpha(double* alpha, double* alphab) const
+{
+    impl_->alpha.download(alpha);
+    impl_->alphab.download(alphab);
+}
+
+
+void VoFSystem::getAlphaPhi1(double* alphaPhi1) const
+{
+    impl_->alphaPhi1.download(alphaPhi1);
 }
 
 } // End namespace gpuLinearSolvers

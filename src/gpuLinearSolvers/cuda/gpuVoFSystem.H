@@ -39,6 +39,11 @@ Description
         fvc::flux(phi, alpha, Gauss interfaceCompression vanLeer cAlpha)
       - the alpha time step of twoPhaseSolver::alphaSolve with MULESCorr:
         implicit upwind predictor and the limited MULES corrections
+      - the mixture viscosity, rhoPhi and the relaxed momentum matrix
+        (VoFSolver::momentumPredictor) of the laminar incompressible
+        mixture: Euler ddt(rho, U), Gauss linearUpwind grad(U)
+        div(rhoPhi, U), Stokes divDevTau(rho, U) with Gauss linear
+        uncorrected laplacian, and its A() and H()
 
     Faces are numbered internal faces first, followed by the faces of all
     non-empty patches. Vectors are passed as interleaved (x y z) triplets.
@@ -93,6 +98,9 @@ struct VoFMesh
     //- Cell volumes and centres
     const double* V;
     const double* C;
+
+    //- Face centres of all faces
+    const double* Cf;
 
     //- Face area vectors and magnitudes of all faces
     const double* Sf;
@@ -189,6 +197,57 @@ public:
             const Controls& predictorControls
         );
 
+        //- Set alphaPhi1 of all faces and alphaPhi2 = phi - alphaPhi1
+        void setAlphaPhi1(const double* alphaPhi1);
+
+
+    // Mixture
+
+        //- incompressibleThermalTwoPhaseVoFMixture viscosity of the cells and
+        //  boundary faces: nu = mu/(a*rho1 + (1 - a)*rho2),
+        //  mu = a*rho1*nu1 + (1 - a)*rho2*nu2, a = alpha1 limited to [0, 1]
+        void mixtureViscosity
+        (
+            const double rho1,
+            const double nu1,
+            const double rho2,
+            const double nu2
+        );
+
+        //- rhoPhi = alphaPhi1*rho1 + alphaPhi2*rho2
+        void rhoPhi(const double rho1, const double rho2);
+
+        //- Upload the mixture density of the cells and boundary faces
+        void setRho(const double* rho, const double* rhob);
+
+        //- Upload the old-time mixture density of the cells
+        void setRhoOld(const double* rho0);
+
+
+    // Momentum
+
+        //- Upload U of the cells and boundary faces
+        void setU(const double* U, const double* Ub);
+
+        //- Upload the old-time U of the cells
+        void setUOld(const double* U0);
+
+        //- Store U and rho as the old-time values
+        void storeMomentumOld();
+
+        //- Set the boundary condition types of U (fixedValue or
+        //  zeroGradient)
+        void setUBoundary(const VoFBc* types);
+
+        //- Assemble the momentum matrix
+        //      ddt(rho, U) + div(rhoPhi, U) + divDevTau(rho, U)
+        //  relax it by relaxationFactor and evaluate A() and H()
+        void momentumMatrix
+        (
+            const double deltaT,
+            const double relaxationFactor
+        );
+
 
     // Results (host arrays)
 
@@ -207,6 +266,31 @@ public:
 
         //- alphaPhi1 of all faces after alphaPredictor
         void getAlphaPhi1(double* alphaPhi1) const;
+
+        //- Mixture viscosity of the cells and boundary faces
+        void getNu(double* nu, double* nub) const;
+
+        //- rhoPhi of all faces
+        void getRhoPhi(double* rhoPhi) const;
+
+        //- grad(U) of the cells (9 components per cell, OpenFOAM order)
+        void getGradU(double* gradU) const;
+
+        //- The relaxed momentum matrix: diag, upper, lower (internal faces)
+        //  and source of the cells, internalCoeffs and boundaryCoeffs of
+        //  the boundary faces (vectors interleaved)
+        void getMomentumMatrix
+        (
+            double* diag,
+            double* upper,
+            double* lower,
+            double* source,
+            double* internalCoeffs,
+            double* boundaryCoeffs
+        ) const;
+
+        //- A() and H() of the momentum matrix of the cells
+        void getAH(double* A, double* H) const;
 };
 
 

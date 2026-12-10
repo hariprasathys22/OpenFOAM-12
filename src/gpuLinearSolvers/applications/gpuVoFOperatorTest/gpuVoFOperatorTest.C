@@ -39,6 +39,7 @@ Description
 
 #include "argList.H"
 #include "regionSolvers.H"
+#include "VoFSolver.H"
 #include "emptyFvPatch.H"
 #include "fixedValueFvPatchFields.H"
 #include "zeroGradientFvPatchFields.H"
@@ -68,6 +69,53 @@ static_assert
 
 namespace
 {
+
+//- Access to the momentum matrix cached by VoFSolver::momentumPredictor
+struct UEqnAccess
+:
+    public solvers::VoFSolver
+{
+    static fvVectorMatrix& UEqn(const solver& s)
+    {
+        const VoFSolver& v = static_cast<const VoFSolver&>(s);
+        return const_cast<fvVectorMatrix&>((v.*(&UEqnAccess::tUEqn))());
+    }
+};
+
+
+//- Read the density and kinematic viscosity of a phase
+void readPhaseProperties
+(
+    const fvMesh& mesh,
+    const word& phase,
+    scalar& rho,
+    scalar& nu
+)
+{
+    const IOdictionary dict
+    (
+        IOobject
+        (
+            IOobject::groupName("physicalProperties", phase),
+            mesh.time().constant(),
+            mesh,
+            IOobject::MUST_READ,
+            IOobject::NO_WRITE,
+            false
+        )
+    );
+
+    if (dict.lookup<word>("viscosityModel") != "constant")
+    {
+        FatalIOErrorInFunction(dict)
+            << "Only the constant viscosityModel is supported"
+            << exit(FatalIOError);
+    }
+
+    rho = dict.lookup<scalar>("rho");
+    nu = dict.lookup<scalar>("nu");
+}
+
 
 //- Non-empty patches, whose faces follow the internal faces on the GPU
 labelList gpuPatches(const fvMesh& mesh)
@@ -143,6 +191,67 @@ const double* ptr(const std::vector<vector>& v)
 const double* ptr(const UList<vector>& v)
 {
     return reinterpret_cast<const double*>(v.begin());
+}
+
+
+const double* ptr(const UList<tensor>& v)
+{
+    return reinterpret_cast<const double*>(v.begin());
+}
+
+
+//- Boundary condition types of U on the GPU patches
+std::vector<gpuLinearSolvers::VoFBc> vectorBcTypes
+(
+    const volVectorField& vf,
+    const labelList& patches
+)
+{
+    std::vector<gpuLinearSolvers::VoFBc> types;
+
+    forAll(patches, i)
+    {
+        const fvPatchVectorField& pf = vf.boundaryField()[patches[i]];
+
+        gpuLinearSolvers::VoFBc t = gpuLinearSolvers::VoFBc::fixedValue;
+
+        if (isA<zeroGradientFvPatchVectorField>(pf))
+        {
+            t = gpuLinearSolvers::VoFBc::zeroGradient;
+        }
+        else if (!isA<fixedValueFvPatchVectorField>(pf))
+        {
+            FatalErrorInFunction
+                << vf.name() << " boundary condition " << pf.type()
+                << " of patch " << pf.patch().name()
+                << " is not supported" << exit(FatalError);
+        }
+
+        types.insert(types.end(), pf.size(), t);
+    }
+
+    return types;
+}
+
+
+//- Values of the patch fields of a FieldField (e.g. fvMatrix
+//  internalCoeffs) on the GPU patches
+template<class Type>
+std::vector<Type> patchValues
+(
+    const FieldField<Field, Type>& ff,
+    const labelList& patches
+)
+{
+    std::vector<Type> v;
+
+    forAll(patches, i)
+    {
+        const Field<Type>& pf = ff[patches[i]];
+        v.insert(v.end(), pf.begin(), pf.end());
+    }
+
+    return v;
 }
 
 
@@ -337,6 +446,7 @@ int main(int argc, char *argv[])
 
     // Mesh
     const std::vector<vector> Sf(allFaces(mesh.Sf(), patches));
+    const std::vector<vector> Cf(allFaces(mesh.Cf(), patches));
     const std::vector<scalar> magSf(allFaces(mesh.magSf(), patches));
     const std::vector<scalar> nonOrthDC
     (
@@ -366,6 +476,7 @@ int main(int argc, char *argv[])
     gm.boundaryCells = bCells.data();
     gm.V = mesh.V().begin();
     gm.C = ptr(mesh.C().primitiveField());
+    gm.Cf = ptr(Cf);
     gm.Sf = ptr(Sf);
     gm.magSf = magSf.data();
     gm.weights = mesh.weights().primitiveField().begin();
@@ -684,10 +795,195 @@ int main(int argc, char *argv[])
         << ": largest relative difference " << worstInterface
         << " (tolerance " << tolerance << ")" << nl << endl;
 
+    // Momentum matrix: OpenFOAM incompressibleVoFEnergy::momentumPredictor
+    // (momentumPredictor no: assembled, relaxed and cached as tUEqn) and the
+    // GPU assembly from the same alpha1, alphaPhi1, rho and U
+    solvers[fluidi].momentumPredictor();
+
+    fvVectorMatrix& UEqn = UEqnAccess::UEqn(solvers[fluidi]);
+    const volVectorField& U = mesh.lookupObject<volVectorField>("U");
+    const volScalarField& rho = mesh.lookupObject<volScalarField>("rho");
+
+    scalar rho1, nu1, rho2, nu2;
+    readPhaseProperties(mesh, phases[0], rho1, nu1);
+    readPhaseProperties(mesh, phases[1], rho2, nu2);
+
+    const label nf = mesh.nInternalFaces();
+    std::vector<scalar> nu_gpu(n), nub_gpu(nb), rhoPhi_gpu(nAll);
+    std::vector<scalar> gradU_gpu(9*n), diag_gpu(n), upper_gpu(nf);
+    std::vector<scalar> lower_gpu(nf), source_gpu(3*n), ic_gpu(3*nb);
+    std::vector<scalar> bc_gpu(3*nb), A_gpu(n), H_gpu(3*n);
+
+    try
+    {
+        gpuLinearSolvers::VoFSystem& gpu = *gpuPtr;
+
+        // alpha1 (cells and boundary) is OpenFOAM's from the interface check
+        gpu.setAlphaPhi1
+        (
+            allFaces
+            (
+                mesh.lookupObject<surfaceScalarField>
+                (
+                    IOobject::groupName("alphaPhi", phases[0])
+                ),
+                patches
+            ).data()
+        );
+        gpu.mixtureViscosity(rho1, nu1, rho2, nu2);
+        gpu.rhoPhi(rho1, rho2);
+
+        gpu.setRho
+        (
+            rho.primitiveField().begin(),
+            boundaryValues(rho, patches).data()
+        );
+        gpu.setRhoOld(rho.oldTime().primitiveField().begin());
+
+        gpu.setU
+        (
+            ptr(U.primitiveField()),
+            ptr(boundaryValues(U, patches))
+        );
+        gpu.setUOld(ptr(U.oldTime().primitiveField()));
+        gpu.setUBoundary(vectorBcTypes(U, patches).data());
+
+        gpu.momentumMatrix(runTime.deltaTValue(), UEqn.relaxationFactor());
+
+        gpu.getNu(nu_gpu.data(), nub_gpu.data());
+        gpu.getRhoPhi(rhoPhi_gpu.data());
+        gpu.getGradU(gradU_gpu.data());
+        gpu.getMomentumMatrix
+        (
+            diag_gpu.data(),
+            upper_gpu.data(),
+            lower_gpu.data(),
+            source_gpu.data(),
+            ic_gpu.data(),
+            bc_gpu.data()
+        );
+        gpu.getAH(A_gpu.data(), H_gpu.data());
+    }
+    catch (const std::exception& e)
+    {
+        FatalErrorInFunction
+            << "GPU momentum assembly failed:" << nl << "    " << e.what()
+            << exit(FatalError);
+    }
+
+    scalar worstMomentum = 0;
+
+    Info<< "Momentum matrix (relaxation factor "
+        << UEqn.relaxationFactor() << ")" << endl;
+
+    if (mesh.foundObject<volScalarField>("nu"))
+    {
+        const volScalarField& nuRef = mesh.lookupObject<volScalarField>("nu");
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("nu", nuRef.primitiveField().begin(), nu_gpu.data(), n)
+        );
+        const std::vector<scalar> ref(boundaryValues(nuRef, patches));
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("nu boundary", ref.data(), nub_gpu.data(), nb)
+        );
+    }
+    {
+        const std::vector<scalar> ref
+        (
+            allFaces(mesh.lookupObject<surfaceScalarField>("rhoPhi"), patches)
+        );
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("rhoPhi", ref.data(), rhoPhi_gpu.data(), nAll)
+        );
+    }
+    {
+        const volTensorField gradURef(fvc::grad(U));
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare
+            (
+                "grad(U)",
+                ptr(gradURef.primitiveField()),
+                gradU_gpu.data(),
+                9*n
+            )
+        );
+    }
+    worstMomentum = max
+    (
+        worstMomentum,
+        compare("diag", UEqn.diag().begin(), diag_gpu.data(), n)
+    );
+    worstMomentum = max
+    (
+        worstMomentum,
+        compare("upper", UEqn.upper().begin(), upper_gpu.data(), nf)
+    );
+    worstMomentum = max
+    (
+        worstMomentum,
+        compare("lower", UEqn.lower().begin(), lower_gpu.data(), nf)
+    );
+    worstMomentum = max
+    (
+        worstMomentum,
+        compare("source", ptr(UEqn.source()), source_gpu.data(), 3*n)
+    );
+    {
+        const std::vector<vector> ref
+        (
+            patchValues(UEqn.internalCoeffs(), patches)
+        );
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("internalCoeffs", ptr(ref), ic_gpu.data(), 3*nb)
+        );
+    }
+    {
+        const std::vector<vector> ref
+        (
+            patchValues(UEqn.boundaryCoeffs(), patches)
+        );
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("boundaryCoeffs", ptr(ref), bc_gpu.data(), 3*nb)
+        );
+    }
+    {
+        const volScalarField ARef(UEqn.A());
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("A", ARef.primitiveField().begin(), A_gpu.data(), n)
+        );
+    }
+    {
+        const volVectorField HRef(UEqn.H());
+        worstMomentum = max
+        (
+            worstMomentum,
+            compare("H", ptr(HRef.primitiveField()), H_gpu.data(), 3*n)
+        );
+    }
+
+    Info<< nl << (worstMomentum <= tolerance ? "PASSED" : "FAILED")
+        << ": largest relative difference " << worstMomentum
+        << " (tolerance " << tolerance << ")" << nl << endl;
+
     const bool passed =
         worst <= tolerance
      && worstMules <= mulesTolerance
-     && worstInterface <= tolerance;
+     && worstInterface <= tolerance
+     && worstMomentum <= tolerance;
 
     return passed ? 0 : 1;
 }

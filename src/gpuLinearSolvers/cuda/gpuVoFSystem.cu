@@ -1145,6 +1145,460 @@ void copyDevice(DevArray<double>& dst, const DevArray<double>& src)
     }
 }
 
+
+// * * * * * * * * * * * * * * * Momentum kernels  * * * * * * * * * * * * * //
+
+//- Tensor field stored as 9 component arrays in OpenFOAM order
+//  (xx xy xz yx yy yz zx zy zz)
+struct TensorView
+{
+    double* c[9];
+};
+
+
+//- Mixture viscosity nu = mu/(a*rho1 + (1 - a)*rho2),
+//  mu = a*rho1*nu1 + (1 - a)*rho2*nu2, a = min(max(alpha1, 0), 1)
+__global__ void mixtureNuKernel
+(
+    const int n,
+    const double* __restrict__ alpha,
+    const double rho1,
+    const double nu1,
+    const double rho2,
+    const double nu2,
+    double* __restrict__ nu
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        const double a = fmin(fmax(alpha[i], 0.0), 1.0);
+        const double mu = a*rho1*nu1 + (1.0 - a)*rho2*nu2;
+        nu[i] = mu/(a*rho1 + (1.0 - a)*rho2);
+    }
+}
+
+
+//- rhoPhi = alphaPhi1*rho1 + alphaPhi2*rho2
+__global__ void rhoPhiKernel
+(
+    const int nAll,
+    const double* __restrict__ alphaPhi1,
+    const double* __restrict__ alphaPhi2,
+    const double rho1,
+    const double rho2,
+    double* __restrict__ rhoPhi
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        rhoPhi[f] = alphaPhi1[f]*rho1 + alphaPhi2[f]*rho2;
+    }
+}
+
+
+//- c = a*b
+__global__ void productKernel
+(
+    const int n,
+    const double* __restrict__ a,
+    const double* __restrict__ b,
+    double* __restrict__ c
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        c[i] = a[i]*b[i];
+    }
+}
+
+
+//- devTauCorr = -(gamma)*dev2(T(grad(U))), gamma = rho*nu
+__global__ void devTauCorrKernel
+(
+    const int n,
+    const double* __restrict__ gamma,
+    const TensorView G,
+    TensorView Td
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        const double m = -gamma[c];
+        const double tr = G.c[0][c] + G.c[4][c] + G.c[8][c];
+        const double tt = (2.0/3.0)*tr;
+
+        for (int i = 0; i < 3; i++)
+        {
+            for (int j = 0; j < 3; j++)
+            {
+                // Transpose: component ij of T(G) is G_ji
+                double t = G.c[3*j + i][c];
+                if (i == j) t = t - tt;
+                Td.c[3*i + j][c] = m*t;
+            }
+        }
+    }
+}
+
+
+//- Explicit sources of the momentum matrix of each cell:
+//    Sdiv:  the linearUpwind correction of fvm::div(rhoPhi, U),
+//           -V*surfaceIntegrate(rhoPhi*((Cf - C) & grad(U)_upwind))
+//    Sdivc: fvm::divc(fvc::flux(devTauCorr), U),
+//           -V*surfaceIntegrate(Sf & interpolate(devTauCorr))
+__global__ void momentumExplicitKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const double* __restrict__ w,
+    const double* __restrict__ Sf,
+    const double* __restrict__ Cf,
+    const double* __restrict__ C,
+    const double* __restrict__ V,
+    const double* __restrict__ rhoPhi,
+    const TensorView G,
+    const TensorView Td,
+    const TensorView Tdb,
+    double* __restrict__ Sdivx,
+    double* __restrict__ Sdivy,
+    double* __restrict__ Sdivz,
+    double* __restrict__ Sdivcx,
+    double* __restrict__ Sdivcy,
+    double* __restrict__ Sdivcz
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double sd[3] = {0, 0, 0};
+        double sc[3] = {0, 0, 0};
+
+        for (int k = cellFacePtr[c]; k < cellFacePtr[c + 1]; k++)
+        {
+            const int code = cellFace[k];
+            const int f = faceOf(code);
+
+            const double sx = Sf[3*f], sy = Sf[3*f + 1], sz = Sf[3*f + 2];
+
+            if (f < nf)
+            {
+                const int o = own[f], ne = nei[f];
+                const double F = rhoPhi[f];
+
+                // linearUpwind::correction: upwind cell for faceFlux > 0
+                const int u = (F > 0) ? o : ne;
+                const double dx = Cf[3*f] - C[3*u];
+                const double dy = Cf[3*f + 1] - C[3*u + 1];
+                const double dz = Cf[3*f + 2] - C[3*u + 2];
+
+                const double wf = w[f];
+
+                for (int j = 0; j < 3; j++)
+                {
+                    const double corr =
+                        dx*G.c[j][u] + dy*G.c[3 + j][u] + dz*G.c[6 + j][u];
+                    const double flux = F*corr;
+
+                    const double tx =
+                        wf*(Td.c[j][o] - Td.c[j][ne]) + Td.c[j][ne];
+                    const double ty =
+                        wf*(Td.c[3 + j][o] - Td.c[3 + j][ne]) + Td.c[3 + j][ne];
+                    const double tz =
+                        wf*(Td.c[6 + j][o] - Td.c[6 + j][ne]) + Td.c[6 + j][ne];
+                    const double tf = sx*tx + sy*ty + sz*tz;
+
+                    if (code >= 0)
+                    {
+                        sd[j] += flux;
+                        sc[j] += tf;
+                    }
+                    else
+                    {
+                        sd[j] -= flux;
+                        sc[j] -= tf;
+                    }
+                }
+            }
+            else
+            {
+                // The linearUpwind correction is zero on non-coupled patches
+                const int b = f - nf;
+                for (int j = 0; j < 3; j++)
+                {
+                    sc[j] +=
+                        sx*Tdb.c[j][b] + sy*Tdb.c[3 + j][b] + sz*Tdb.c[6 + j][b];
+                }
+            }
+        }
+
+        const double Vc = V[c];
+
+        Sdivx[c] = -(Vc*(sd[0]/Vc));
+        Sdivy[c] = -(Vc*(sd[1]/Vc));
+        Sdivz[c] = -(Vc*(sd[2]/Vc));
+        Sdivcx[c] = -(Vc*(sc[0]/Vc));
+        Sdivcy[c] = -(Vc*(sc[1]/Vc));
+        Sdivcz[c] = -(Vc*(sc[2]/Vc));
+    }
+}
+
+
+//- Off-diagonal coefficients of the momentum matrix:
+//  upwind fvm::div(rhoPhi, U) and -fvm::laplacian(gamma, U)
+__global__ void momentumFaceKernel
+(
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const double* __restrict__ w,
+    const double* __restrict__ magSf,
+    const double* __restrict__ nonOrthDC,
+    const double* __restrict__ rhoPhi,
+    const double* __restrict__ gamma,
+    double* __restrict__ divUpper,
+    double* __restrict__ divLower,
+    double* __restrict__ lapUpper,
+    double* __restrict__ upper,
+    double* __restrict__ lower
+)
+{
+    GRID_STRIDE(f, nf)
+    {
+        const double F = rhoPhi[f];
+        const double l = (-pos0Of(F))*F;
+        const double u = l + F;
+
+        const double gf = linearFace(f, own, nei, w, gamma);
+        const double lap = nonOrthDC[f]*(gf*magSf[f]);
+
+        divUpper[f] = u;
+        divLower[f] = l;
+        lapUpper[f] = lap;
+        upper[f] = u + (-lap);
+        lower[f] = l + (-lap);
+    }
+}
+
+
+//- Boundary coefficients of the momentum matrix (fixedValue and
+//  zeroGradient U): div internal/boundary coefficients plus those of the
+//  negated laplacian
+__global__ void momentumBoundaryKernel
+(
+    const int nb,
+    const int nf,
+    const int* __restrict__ type,
+    const double* __restrict__ magSf,
+    const double* __restrict__ bDC,
+    const double* __restrict__ rhoPhi,
+    const double* __restrict__ gammab,
+    const double* __restrict__ Ubx,
+    const double* __restrict__ Uby,
+    const double* __restrict__ Ubz,
+    double* __restrict__ icx,
+    double* __restrict__ icy,
+    double* __restrict__ icz,
+    double* __restrict__ bcx,
+    double* __restrict__ bcy,
+    double* __restrict__ bcz
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const double F = rhoPhi[nf + b];
+        const double dc = bDC[b];
+        const double pGamma = gammab[b]*magSf[nf + b];
+        const bool fixed = type[b] == bcFixedValue;
+
+        const double vb[3] = {Ubx[b], Uby[b], Ubz[b]};
+        double ic[3], bc[3];
+
+        for (int k = 0; k < 3; k++)
+        {
+            double icDiv, bcDiv, icLap, bcLap;
+
+            if (fixed)
+            {
+                icDiv = F*0.0;
+                bcDiv = (-F)*vb[k];
+                icLap = pGamma*(-dc);
+                bcLap = (-pGamma)*(dc*vb[k]);
+            }
+            else
+            {
+                icDiv = F*1.0;
+                bcDiv = (-F)*0.0;
+                icLap = pGamma*0.0;
+                bcLap = (-pGamma)*0.0;
+            }
+
+            ic[k] = icDiv + (-icLap);
+            bc[k] = bcDiv + (-bcLap);
+        }
+
+        icx[b] = ic[0]; icy[b] = ic[1]; icz[b] = ic[2];
+        bcx[b] = bc[0]; bcy[b] = bc[1]; bcz[b] = bc[2];
+    }
+}
+
+
+//- Diagonal and source of the momentum matrix, fvMatrix::relax(alpha),
+//  A() and H() of each cell
+__global__ void momentumCellKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const double* __restrict__ V,
+    const double* __restrict__ rho,
+    const double* __restrict__ rho0,
+    const double* __restrict__ divUpper,
+    const double* __restrict__ divLower,
+    const double* __restrict__ lapUpper,
+    const double* __restrict__ upper,
+    const double* __restrict__ lower,
+    const TensorView U3,
+    const TensorView ib,
+    const TensorView S3,
+    const double rDeltaT,
+    const double relax,
+    double* __restrict__ diag,
+    double* __restrict__ A,
+    TensorView out
+)
+{
+    // U3:  U (c[0..2]) and U0 (c[3..5]) of the cells
+    // ib:  internalCoeffs (c[0..2]) and boundaryCoeffs (c[3..5])
+    // S3:  Sdiv (c[0..2]) and Sdivc (c[3..5])
+    // out: source (c[0..2]) and H (c[3..5])
+
+    GRID_STRIDE(c, n)
+    {
+        const int kBegin = cellFacePtr[c];
+        const int kEnd = cellFacePtr[c + 1];
+        const double Vc = V[c];
+
+        double divD = 0, lapD = 0, sumOff = 0;
+        int kb = kBegin;
+
+        for (; kb < kEnd; kb++)
+        {
+            const int code = cellFace[kb];
+            if (faceOf(code) >= nf) break;
+
+            if (code >= 0)
+            {
+                divD -= divLower[code];
+                lapD -= lapUpper[code];
+                sumOff += fabs(upper[code]);
+            }
+            else
+            {
+                divD -= divUpper[~code];
+                lapD -= lapUpper[~code];
+                sumOff += fabs(lower[~code]);
+            }
+        }
+
+        const double D0 = (rDeltaT*rho[c])*Vc + divD + (-lapD);
+
+        double S[3];
+        for (int j = 0; j < 3; j++)
+        {
+            S[j] = (rDeltaT*rho0[c])*U3.c[3 + j][c]*Vc + S3.c[j][c];
+            S[j] = S[j] + S3.c[3 + j][c];
+        }
+
+        // fvMatrix::relax
+        double D = D0;
+        if (relax > 0)
+        {
+            for (int k = kb; k < kEnd; k++)
+            {
+                const int b = cellFace[k] - nf;
+                const double m = fmax
+                (
+                    fmax(fabs(ib.c[0][b]), fabs(ib.c[1][b])),
+                    fabs(ib.c[2][b])
+                );
+                D += m;
+            }
+
+            D = fmax(fabs(D), sumOff);
+            D /= relax;
+
+            for (int k = kb; k < kEnd; k++)
+            {
+                const int b = cellFace[k] - nf;
+                D -= fmin(fmin(ib.c[0][b], ib.c[1][b]), ib.c[2][b]);
+            }
+
+            for (int j = 0; j < 3; j++)
+            {
+                S[j] += (D - D0)*U3.c[j][c];
+            }
+        }
+
+        diag[c] = D;
+
+        // A = (diag + sum cmptAv(internalCoeffs))/V
+        double DA = D;
+        for (int k = kb; k < kEnd; k++)
+        {
+            const int b = cellFace[k] - nf;
+            DA += (ib.c[0][b] + ib.c[1][b] + ib.c[2][b])/3;
+        }
+        A[c] = DA/Vc;
+
+        // H
+        for (int j = 0; j < 3; j++)
+        {
+            double bd = 0;
+            for (int k = kb; k < kEnd; k++)
+            {
+                bd += ib.c[j][cellFace[k] - nf];
+            }
+            bd = -bd;
+            for (int k = kb; k < kEnd; k++)
+            {
+                const int b = cellFace[k] - nf;
+                bd += (ib.c[0][b] + ib.c[1][b] + ib.c[2][b])/3;
+            }
+
+            double Hl = 0;
+            for (int k = kBegin; k < kb; k++)
+            {
+                const int code = cellFace[k];
+                if (code >= 0)
+                {
+                    Hl -= upper[code]*U3.c[j][nei[code]];
+                }
+                else
+                {
+                    Hl -= lower[~code]*U3.c[j][own[~code]];
+                }
+            }
+
+            double H = bd*U3.c[j][c];
+            H += Hl + S[j];
+
+            for (int k = kb; k < kEnd; k++)
+            {
+                H += ib.c[3 + j][cellFace[k] - nf];
+            }
+
+            out.c[j][c] = S[j];
+            out.c[3 + j][c] = H/Vc;
+        }
+    }
+}
+
 } // End anonymous namespace
 
 
@@ -1195,6 +1649,40 @@ struct VoFSystem::Impl
     DevArray<double> alphaPhi1, alphaPhi2, corr, lambda;
     DevArray<double> psiMaxn, psiMinn, sumPhip, mSumPhim, lambdam, lambdap;
     LduSystem alphaEqn;
+
+    // Mixture
+    DevArray<double> nu, nub, rho, rhob, rho0, gamma, gammab, rhoPhiF;
+
+    // Momentum
+    DevArray<double> Cf;
+    DevArray<int> UBcType;
+    DevVector U, Ub, U0, Sdiv, Sdivc, mSource, mIc, mBc, H;
+    DevArray<double> G[9], Gb[9], Td[9], Tdb[9];
+    DevArray<double> divUpper, divLower, lapUpper, mUpper, mLower, mDiag, A;
+
+    static TensorView view(const DevArray<double>* a)
+    {
+        TensorView t;
+        for (int i = 0; i < 9; i++) t.c[i] = a[i].get();
+        return t;
+    }
+
+    static TensorView view(const DevVector& a, const DevVector& b)
+    {
+        TensorView t;
+        for (int i = 0; i < 3; i++)
+        {
+            t.c[i] = a[i];
+            t.c[3 + i] = b[i];
+            t.c[6 + i] = nullptr;
+        }
+        return t;
+    }
+
+    BcView UBc() const
+    {
+        return BcView{UBcType.get(), nullptr, nullptr, nullptr};
+    }
 
 
     int grid(const int size) const
@@ -1434,6 +1922,43 @@ VoFSystem::VoFSystem(const VoFMesh& m)
     }
 
     d.alphaEqn.setAddressing(d.n, d.nf, m.owner, m.neighbour);
+
+    // Mixture and momentum
+    d.Cf.upload(m.Cf, 3*std::size_t(d.nAll));
+    {
+        const std::vector<int> types(d.nb, bcFixedValue);
+        d.UBcType.upload(types);
+    }
+    for (DevArray<double>* a : {&d.nu, &d.rho, &d.rho0, &d.gamma,
+        &d.mDiag, &d.A})
+    {
+        a->resize(d.n);
+    }
+    for (DevArray<double>* a : {&d.nub, &d.rhob, &d.gammab})
+    {
+        a->resize(d.nb);
+    }
+    for (DevArray<double>* a : {&d.divUpper, &d.divLower, &d.lapUpper,
+        &d.mUpper, &d.mLower})
+    {
+        a->resize(d.nf);
+    }
+    d.rhoPhiF.resize(d.nAll);
+    for (DevVector* v : {&d.U, &d.U0, &d.Sdiv, &d.Sdivc, &d.mSource, &d.H})
+    {
+        v->resize(d.n);
+    }
+    for (DevVector* v : {&d.Ub, &d.mIc, &d.mBc})
+    {
+        v->resize(d.nb);
+    }
+    for (int i = 0; i < 9; i++)
+    {
+        d.G[i].resize(d.n);
+        d.Td[i].resize(d.n);
+        d.Gb[i].resize(d.nb);
+        d.Tdb[i].resize(d.nb);
+    }
 }
 
 
@@ -1724,6 +2249,258 @@ void VoFSystem::getAlpha(double* alpha, double* alphab) const
 void VoFSystem::getAlphaPhi1(double* alphaPhi1) const
 {
     impl_->alphaPhi1.download(alphaPhi1);
+}
+
+
+void VoFSystem::setAlphaPhi1(const double* alphaPhi1)
+{
+    Impl& d = *impl_;
+    d.alphaPhi1.upload(alphaPhi1, d.nAll);
+    subtractKernel<<<d.grid(d.nAll), blockSize>>>
+    (
+        d.nAll, d.phi.get(), d.alphaPhi1.get(), d.alphaPhi2.get()
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::mixtureViscosity
+(
+    const double rho1,
+    const double nu1,
+    const double rho2,
+    const double nu2
+)
+{
+    Impl& d = *impl_;
+
+    mixtureNuKernel<<<d.grid(d.n), blockSize>>>
+    (
+        d.n, d.alpha.get(), rho1, nu1, rho2, nu2, d.nu.get()
+    );
+    mixtureNuKernel<<<d.grid(d.nb), blockSize>>>
+    (
+        d.nb, d.alphab.get(), rho1, nu1, rho2, nu2, d.nub.get()
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::rhoPhi(const double rho1, const double rho2)
+{
+    Impl& d = *impl_;
+
+    rhoPhiKernel<<<d.grid(d.nAll), blockSize>>>
+    (
+        d.nAll, d.alphaPhi1.get(), d.alphaPhi2.get(), rho1, rho2,
+        d.rhoPhiF.get()
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::setRho(const double* rho, const double* rhob)
+{
+    Impl& d = *impl_;
+    d.rho.upload(rho, d.n);
+    d.rhob.upload(rhob, d.nb);
+}
+
+
+void VoFSystem::setRhoOld(const double* rho0)
+{
+    Impl& d = *impl_;
+    d.rho0.upload(rho0, d.n);
+}
+
+
+void VoFSystem::setU(const double* U, const double* Ub)
+{
+    Impl& d = *impl_;
+    d.U.upload(U, d.n);
+    d.Ub.upload(Ub, d.nb);
+}
+
+
+void VoFSystem::setUOld(const double* U0)
+{
+    Impl& d = *impl_;
+    d.U0.upload(U0, d.n);
+}
+
+
+void VoFSystem::storeMomentumOld()
+{
+    Impl& d = *impl_;
+    for (int i = 0; i < 3; i++)
+    {
+        copyDevice(d.U0.c[i], d.U.c[i]);
+    }
+    copyDevice(d.rho0, d.rho);
+}
+
+
+void VoFSystem::setUBoundary(const VoFBc* types)
+{
+    Impl& d = *impl_;
+
+    std::vector<int> t(d.nb);
+    for (int b = 0; b < d.nb; b++)
+    {
+        if (types[b] == VoFBc::mixed)
+        {
+            throw std::runtime_error
+            (
+                "setUBoundary: only fixedValue and zeroGradient are supported"
+            );
+        }
+        t[b] = static_cast<int>(types[b]);
+    }
+
+    d.UBcType.upload(t);
+}
+
+
+void VoFSystem::momentumMatrix
+(
+    const double deltaT,
+    const double relaxationFactor
+)
+{
+    Impl& d = *impl_;
+    const int n = d.n, nf = d.nf, nb = d.nb;
+
+    // gamma = rho*nuEff of the cells and boundary faces
+    productKernel<<<d.grid(n), blockSize>>>
+    (
+        n, d.rho.get(), d.nu.get(), d.gamma.get()
+    );
+    productKernel<<<d.grid(nb), blockSize>>>
+    (
+        nb, d.rhob.get(), d.nub.get(), d.gammab.get()
+    );
+
+    // grad(U) (Gauss linear) component by component: G_ij = d(U_j)/dx_i
+    for (int j = 0; j < 3; j++)
+    {
+        gaussGradKernel<<<d.grid(n), blockSize>>>
+        (
+            n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.own.get(),
+            d.nei.get(), d.w.get(), d.Sf.get(), d.V.get(), d.U[j], d.Ub[j],
+            d.G[j].get(), d.G[3 + j].get(), d.G[6 + j].get()
+        );
+
+        if (nb)
+        {
+            gradBoundaryKernel<<<d.grid(nb), blockSize>>>
+            (
+                nb, nf, d.bCells.get(), d.Sf.get(), d.magSf.get(),
+                d.bDC.get(), d.UBc(), d.U[j], d.Ub[j],
+                d.G[j].get(), d.G[3 + j].get(), d.G[6 + j].get(),
+                d.Gb[j].get(), d.Gb[3 + j].get(), d.Gb[6 + j].get()
+            );
+        }
+    }
+
+    devTauCorrKernel<<<d.grid(n), blockSize>>>
+    (
+        n, d.gamma.get(), Impl::view(d.G), Impl::view(d.Td)
+    );
+    devTauCorrKernel<<<d.grid(nb), blockSize>>>
+    (
+        nb, d.gammab.get(), Impl::view(d.Gb), Impl::view(d.Tdb)
+    );
+
+    momentumExplicitKernel<<<d.grid(n), blockSize>>>
+    (
+        n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.own.get(),
+        d.nei.get(), d.w.get(), d.Sf.get(), d.Cf.get(), d.C.get(),
+        d.V.get(), d.rhoPhiF.get(), Impl::view(d.G), Impl::view(d.Td),
+        Impl::view(d.Tdb), d.Sdiv[0], d.Sdiv[1], d.Sdiv[2],
+        d.Sdivc[0], d.Sdivc[1], d.Sdivc[2]
+    );
+
+    momentumFaceKernel<<<d.grid(nf), blockSize>>>
+    (
+        nf, d.own.get(), d.nei.get(), d.w.get(), d.magSf.get(),
+        d.nonOrthDC.get(), d.rhoPhiF.get(), d.gamma.get(),
+        d.divUpper.get(), d.divLower.get(), d.lapUpper.get(),
+        d.mUpper.get(), d.mLower.get()
+    );
+
+    if (nb)
+    {
+        momentumBoundaryKernel<<<d.grid(nb), blockSize>>>
+        (
+            nb, nf, d.UBcType.get(), d.magSf.get(), d.bDC.get(),
+            d.rhoPhiF.get(), d.gammab.get(), d.Ub[0], d.Ub[1], d.Ub[2],
+            d.mIc[0], d.mIc[1], d.mIc[2], d.mBc[0], d.mBc[1], d.mBc[2]
+        );
+    }
+
+    momentumCellKernel<<<d.grid(n), blockSize>>>
+    (
+        n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.own.get(),
+        d.nei.get(), d.V.get(), d.rho.get(), d.rho0.get(),
+        d.divUpper.get(), d.divLower.get(), d.lapUpper.get(),
+        d.mUpper.get(), d.mLower.get(),
+        Impl::view(d.U, d.U0), Impl::view(d.mIc, d.mBc),
+        Impl::view(d.Sdiv, d.Sdivc), 1.0/deltaT, relaxationFactor,
+        d.mDiag.get(), d.A.get(), Impl::view(d.mSource, d.H)
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::getNu(double* nu, double* nub) const
+{
+    impl_->nu.download(nu);
+    impl_->nub.download(nub);
+}
+
+
+void VoFSystem::getRhoPhi(double* rhoPhi) const
+{
+    impl_->rhoPhiF.download(rhoPhi);
+}
+
+
+void VoFSystem::getGradU(double* gradU) const
+{
+    const Impl& d = *impl_;
+    std::vector<double> h(d.n);
+    for (int i = 0; i < 9; i++)
+    {
+        d.G[i].download(h.data());
+        for (int c = 0; c < d.n; c++) gradU[9*std::size_t(c) + i] = h[c];
+    }
+}
+
+
+void VoFSystem::getMomentumMatrix
+(
+    double* diag,
+    double* upper,
+    double* lower,
+    double* source,
+    double* internalCoeffs,
+    double* boundaryCoeffs
+) const
+{
+    const Impl& d = *impl_;
+    d.mDiag.download(diag);
+    d.mUpper.download(upper);
+    d.mLower.download(lower);
+    d.mSource.download(source);
+    d.mIc.download(internalCoeffs);
+    d.mBc.download(boundaryCoeffs);
+}
+
+
+void VoFSystem::getAH(double* A, double* H) const
+{
+    impl_->A.download(A);
+    impl_->H.download(H);
 }
 
 } // End namespace gpuLinearSolvers

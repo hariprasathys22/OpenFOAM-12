@@ -81,6 +81,24 @@ enum class VoFBc : int
 };
 
 
+//- Boundary condition of a boundary face of p_rgh
+enum class VoFPressureBc : int
+{
+    //- fixedFluxPressure: gradient set by constrainPressure
+    fixedFluxPressure = 0,
+
+    //- prghTotalPressure (incompressible, psi none):
+    //  p0 - 0.5*rho*neg(phi)*magSqr(U) - rho*ghf
+    prghTotalPressure = 1,
+
+    //- fixedValue (value set with setPrgh)
+    fixedValue = 2,
+
+    //- zeroGradient
+    zeroGradient = 3
+};
+
+
 //- Mesh geometry of a VoF region (host arrays, copied)
 struct VoFMesh
 {
@@ -114,6 +132,10 @@ struct VoFMesh
 
     //- fvPatch::deltaCoeffs of the boundary faces (patch field snGrad)
     const double* boundaryDeltaCoeffs;
+
+    //- inv(surfaceSum(Sf/magSf*Sf)) of the cells (fvc::reconstruct),
+    //  9 components per cell
+    const double* reconstructInv;
 };
 
 
@@ -248,6 +270,53 @@ public:
             const double relaxationFactor
         );
 
+        //- Set the U values of the flowRateInletVelocity faces
+        //  [start, start + size) of the boundary faces for the mass flow
+        //  rate: -flowRate/sum(rho*magSf)*nf
+        void updateFlowRateInlet
+        (
+            const int start,
+            const int size,
+            const double flowRate
+        );
+
+
+    // Pressure
+
+        //- Upload buoyancy gh of the cells and boundary faces and ghf of all
+        //  faces
+        void setBuoyancy
+        (
+            const double* gh,
+            const double* ghb,
+            const double* ghf
+        );
+
+        //- Upload p_rgh of the cells and boundary faces
+        void setPrgh(const double* p_rgh, const double* p_rghb);
+
+        //- Set the boundary condition types of p_rgh and p0 of the
+        //  prghTotalPressure faces (nBoundaryFaces, may be null if none)
+        void setPrghBoundary(const VoFPressureBc* types, const double* p0);
+
+        //- Upload the old-time phi of all faces
+        void setPhiOld(const double* phi0);
+
+        //- twoPhaseSolver::incompressiblePressureCorrector (static mesh, no
+        //  reference, no field relaxation): nCorr correctors of p_rgh,
+        //  updating phi, U, p_rgh and p. The last corrector uses
+        //  finalControls if finalIter. results holds nCorr entries.
+        void pressureCorrector
+        (
+            const double deltaT,
+            const double sigma,
+            const int nCorr,
+            const Controls& controls,
+            const Controls& finalControls,
+            const bool finalIter,
+            Result* results
+        );
+
 
     // Results (host arrays)
 
@@ -291,6 +360,21 @@ public:
 
         //- A() and H() of the momentum matrix of the cells
         void getAH(double* A, double* H) const;
+
+        //- U of the cells and boundary faces
+        void getU(double* U, double* Ub) const;
+
+        //- phi of all faces
+        void getPhi(double* phi) const;
+
+        //- p_rgh and p of the cells and boundary faces
+        void getPressure
+        (
+            double* p_rgh,
+            double* p_rghb,
+            double* p,
+            double* pb
+        ) const;
 };
 
 

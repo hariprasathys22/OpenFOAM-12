@@ -1476,7 +1476,7 @@ __global__ void momentumCellKernel
     // U3:  U (c[0..2]) and U0 (c[3..5]) of the cells
     // ib:  internalCoeffs (c[0..2]) and boundaryCoeffs (c[3..5])
     // S3:  Sdiv (c[0..2]) and Sdivc (c[3..5])
-    // out: source (c[0..2]) and H (c[3..5])
+    // out: source (c[0..2])
 
     GRID_STRIDE(c, n)
     {
@@ -1556,7 +1556,43 @@ __global__ void momentumCellKernel
         }
         A[c] = DA/Vc;
 
-        // H
+        for (int j = 0; j < 3; j++)
+        {
+            out.c[j][c] = S[j];
+        }
+    }
+}
+
+
+//- fvMatrix::H() of the momentum matrix for the current U
+__global__ void momentumHKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const double* __restrict__ V,
+    const double* __restrict__ upper,
+    const double* __restrict__ lower,
+    const TensorView U3,
+    const TensorView ib,
+    const TensorView S3,
+    TensorView H3
+)
+{
+    // U3: U (c[0..2]), ib: internalCoeffs (c[0..2]) and boundaryCoeffs
+    // (c[3..5]), S3: source (c[0..2]), H3: H (c[0..2])
+
+    GRID_STRIDE(c, n)
+    {
+        const int kBegin = cellFacePtr[c];
+        const int kEnd = cellFacePtr[c + 1];
+
+        int kb = kBegin;
+        while (kb < kEnd && faceOf(cellFace[kb]) < nf) kb++;
+
         for (int j = 0; j < 3; j++)
         {
             double bd = 0;
@@ -1586,15 +1622,584 @@ __global__ void momentumCellKernel
             }
 
             double H = bd*U3.c[j][c];
-            H += Hl + S[j];
+            H += Hl + S3.c[j][c];
 
             for (int k = kb; k < kEnd; k++)
             {
                 H += ib.c[3 + j][cellFace[k] - nf];
             }
 
-            out.c[j][c] = S[j];
-            out.c[3 + j][c] = H/Vc;
+            H3.c[j][c] = H/V[c];
+        }
+    }
+}
+
+
+// * * * * * * * * * * * * * * Pressure kernels  * * * * * * * * * * * * * * //
+
+constexpr int pbcFixedFlux = static_cast<int>(VoFPressureBc::fixedFluxPressure);
+constexpr int pbcPrghTotal = static_cast<int>(VoFPressureBc::prghTotalPressure);
+constexpr int pbcFixedValue = static_cast<int>(VoFPressureBc::fixedValue);
+
+
+//- rAU = 1/A of the cells and of the boundary faces (A extrapolated), its
+//  linear interpolate rAUf and rho*rAU of the cells
+__global__ void rAUKernel
+(
+    const int n,
+    const double* __restrict__ A,
+    const double* __restrict__ rho,
+    double* __restrict__ rAU,
+    double* __restrict__ rhorAU
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        rAU[c] = 1.0/A[c];
+        rhorAU[c] = rho[c]*rAU[c];
+    }
+}
+
+
+__global__ void rAUfKernel
+(
+    const int nAll,
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const int* __restrict__ bCells,
+    const double* __restrict__ w,
+    const double* __restrict__ A,
+    const double* __restrict__ rAU,
+    double* __restrict__ rAUf
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        rAUf[f] =
+            f < nf
+          ? linearFace(f, own, nei, w, rAU)
+          : 1.0/A[bCells[f - nf]];
+    }
+}
+
+
+//- HbyA = constrainHbyA(rAU*H, U, p_rgh) of the cells and boundary faces
+__global__ void HbyAKernel
+(
+    const int n,
+    const int nb,
+    const int* __restrict__ bCells,
+    const int* __restrict__ UType,
+    const double* __restrict__ A,
+    const double* __restrict__ rAU,
+    const TensorView H3,
+    TensorView HbyA3
+)
+{
+    // H3: H (c[0..2]) and U boundary values (c[3..5])
+    // HbyA3: HbyA of the cells (c[0..2]) and boundary faces (c[3..5])
+
+    GRID_STRIDE(i, n + nb)
+    {
+        if (i < n)
+        {
+            for (int j = 0; j < 3; j++)
+            {
+                HbyA3.c[j][i] = rAU[i]*H3.c[j][i];
+            }
+        }
+        else
+        {
+            const int b = i - n;
+            const int c = bCells[b];
+
+            for (int j = 0; j < 3; j++)
+            {
+                HbyA3.c[3 + j][b] =
+                    UType[b] == bcFixedValue
+                  ? H3.c[3 + j][b]
+                  : (1.0/A[c])*H3.c[j][c];
+            }
+        }
+    }
+}
+
+
+//- phiHbyA = flux(HbyA) + interpolate(rho*rAU)*ddtCorr(U, phi) + phig,
+//  phig = (stf - ghf*snGrad(rho))*rAUf*magSf
+__global__ void phiHbyAKernel
+(
+    const int nAll,
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const int* __restrict__ bCells,
+    const double* __restrict__ w,
+    const double* __restrict__ Sf,
+    const double* __restrict__ magSf,
+    const double* __restrict__ nonOrthDC,
+    const double* __restrict__ bDC,
+    const TensorView HbyA3,
+    const TensorView U03,
+    const double* __restrict__ phi0,
+    const double* __restrict__ rhorAU,
+    const double* __restrict__ rho,
+    const double* __restrict__ rhob,
+    const double* __restrict__ stf,
+    const double* __restrict__ ghf,
+    const double* __restrict__ rAUf,
+    const double rDeltaT,
+    const double small,
+    double* __restrict__ phig,
+    double* __restrict__ phiHbyA
+)
+{
+    // HbyA3: HbyA of the cells (c[0..2]) and boundary faces (c[3..5])
+    // U03: U0 of the cells (c[0..2])
+
+    GRID_STRIDE(f, nAll)
+    {
+        const double sx = Sf[3*f], sy = Sf[3*f + 1], sz = Sf[3*f + 2];
+
+        double ph, snRho;
+
+        if (f < nf)
+        {
+            const int o = own[f], ne = nei[f];
+            const double wf = w[f];
+
+            double h[3], u0[3];
+            for (int j = 0; j < 3; j++)
+            {
+                h[j] = wf*(HbyA3.c[j][o] - HbyA3.c[j][ne]) + HbyA3.c[j][ne];
+                u0[j] = wf*(U03.c[j][o] - U03.c[j][ne]) + U03.c[j][ne];
+            }
+
+            const double fluxH = sx*h[0] + sy*h[1] + sz*h[2];
+
+            // EulerDdtScheme::fvcDdtPhiCorr with the flux normalised
+            // ddtCouplingCoeff
+            const double phiCorr = phi0[f] - (sx*u0[0] + sy*u0[1] + sz*u0[2]);
+            const double coeff =
+                1 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + small), 1.0);
+            const double ddtCorr = (coeff*rDeltaT)*phiCorr;
+
+            const double rrf = linearFace(f, own, nei, w, rhorAU);
+
+            ph = fluxH + rrf*ddtCorr;
+            snRho = nonOrthDC[f]*(rho[ne] - rho[o]);
+        }
+        else
+        {
+            // ddtCouplingCoeff is zero on non-coupled patches
+            const int b = f - nf;
+            ph = sx*HbyA3.c[3][b] + sy*HbyA3.c[4][b] + sz*HbyA3.c[5][b];
+            snRho = bDC[b]*(rhob[b] - rho[bCells[b]]);
+        }
+
+        const double pg = ((stf[f] - ghf[f]*snRho)*rAUf[f])*magSf[f];
+
+        phig[f] = pg;
+        phiHbyA[f] = ph + pg;
+    }
+}
+
+
+//- Update the p_rgh boundary conditions for the corrector:
+//  fixedFluxPressure (constrainPressure): gradient =
+//      (phiHbyA - (Sf & U))/(magSf*rAUf)
+//  prghTotalPressure: p0 - 0.5*rho*neg(phi)*magSqr(U) - rho*ghf
+__global__ void pressureBcKernel
+(
+    const int nb,
+    const int nf,
+    const int* __restrict__ type,
+    const double* __restrict__ Sf,
+    const double* __restrict__ magSf,
+    const double* __restrict__ phiHbyA,
+    const double* __restrict__ phi,
+    const double* __restrict__ rAUf,
+    const double* __restrict__ rhob,
+    const double* __restrict__ ghf,
+    const double* __restrict__ p0,
+    const double* __restrict__ Ubx,
+    const double* __restrict__ Uby,
+    const double* __restrict__ Ubz,
+    double* __restrict__ grad,
+    double* __restrict__ pb
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const int f = nf + b;
+        const int t = type[b];
+
+        if (t == pbcFixedFlux)
+        {
+            const double SfU =
+                Sf[3*f]*Ubx[b] + Sf[3*f + 1]*Uby[b] + Sf[3*f + 2]*Ubz[b];
+            grad[b] = (phiHbyA[f] - SfU)/(magSf[f]*rAUf[f]);
+        }
+        else if (t == pbcPrghTotal)
+        {
+            const double negPhi = (phi[f] < 0) ? 1 : 0;
+            const double magSqrU = Ubx[b]*Ubx[b] + Uby[b]*Uby[b] + Ubz[b]*Ubz[b];
+            const double K0mKp = (-0.5*negPhi)*magSqrU;
+            const double p = p0[b] + rhob[b]*K0mKp;
+            pb[b] = p - rhob[b]*ghf[f];
+        }
+    }
+}
+
+
+//- Coefficients of the p_rgh equation div(phiHbyA) - laplacian(rAUf, p_rgh)
+//  (the negated laplacian): upper of the internal faces
+__global__ void pressureFaceKernel
+(
+    const int nf,
+    const double* __restrict__ magSf,
+    const double* __restrict__ nonOrthDC,
+    const double* __restrict__ rAUf,
+    double* __restrict__ lapUpper,
+    double* __restrict__ pUpper
+)
+{
+    GRID_STRIDE(f, nf)
+    {
+        const double lap = nonOrthDC[f]*(rAUf[f]*magSf[f]);
+        lapUpper[f] = lap;
+        pUpper[f] = -lap;
+    }
+}
+
+
+//- internalCoeffs and boundaryCoeffs of the p_rgh equation
+__global__ void pressureBoundaryKernel
+(
+    const int nb,
+    const int nf,
+    const int* __restrict__ type,
+    const double* __restrict__ magSf,
+    const double* __restrict__ bDC,
+    const double* __restrict__ rAUf,
+    const double* __restrict__ grad,
+    const double* __restrict__ pb,
+    double* __restrict__ ic,
+    double* __restrict__ bc
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const int f = nf + b;
+        const int t = type[b];
+        const double pGamma = rAUf[f]*magSf[f];
+
+        double i, k;
+
+        if (t == pbcFixedFlux)
+        {
+            i = pGamma*0.0;
+            k = (-pGamma)*grad[b];
+        }
+        else if (t == pbcPrghTotal || t == pbcFixedValue)
+        {
+            const double dc = bDC[b];
+            i = pGamma*(-dc);
+            k = (-pGamma)*(dc*pb[b]);
+        }
+        else
+        {
+            i = pGamma*0.0;
+            k = (-pGamma)*0.0;
+        }
+
+        ic[b] = -i;
+        bc[b] = -k;
+    }
+}
+
+
+//- Diagonal (including the boundary contributions) and source (including
+//  div(phiHbyA) and the boundary contributions) of the p_rgh equation
+__global__ void pressureCellKernel
+(
+    const int n,
+    const int nf,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const double* __restrict__ V,
+    const double* __restrict__ lapUpper,
+    const double* __restrict__ phiHbyA,
+    const double* __restrict__ ic,
+    const double* __restrict__ bc,
+    double* __restrict__ diag,
+    double* __restrict__ source
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double lapD = 0, s = 0;
+
+        const int kEnd = cellFacePtr[c + 1];
+        int k = cellFacePtr[c];
+
+        for (; k < kEnd; k++)
+        {
+            const int code = cellFace[k];
+            const int f = faceOf(code);
+            if (f >= nf) break;
+
+            lapD -= lapUpper[f];
+
+            if (code >= 0)
+            {
+                s += phiHbyA[f];
+            }
+            else
+            {
+                s -= phiHbyA[f];
+            }
+        }
+
+        const int kb = k;
+        for (; k < kEnd; k++)
+        {
+            s += phiHbyA[cellFace[k]];
+        }
+
+        const double Vc = V[c];
+        double d = -lapD;
+        double src = -(Vc*(s/Vc));
+
+        for (k = kb; k < kEnd; k++)
+        {
+            const int b = cellFace[k] - nf;
+            d += ic[b];
+            src += bc[b];
+        }
+
+        diag[c] = d;
+        source[c] = src;
+    }
+}
+
+
+//- p_rgh.correctBoundaryConditions(): fixedFluxPressure and zeroGradient
+__global__ void pressureEvaluateKernel
+(
+    const int nb,
+    const int* __restrict__ type,
+    const int* __restrict__ bCells,
+    const double* __restrict__ bDC,
+    const double* __restrict__ grad,
+    const double* __restrict__ p,
+    double* __restrict__ pb
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const int t = type[b];
+        const double pc = p[bCells[b]];
+
+        if (t == pbcFixedFlux)
+        {
+            pb[b] = pc + grad[b]/bDC[b];
+        }
+        else if (t != pbcPrghTotal && t != pbcFixedValue)
+        {
+            pb[b] = pc;
+        }
+    }
+}
+
+
+//- phi = phiHbyA + p_rghEqn.flux() and ssf = (phig + flux)/rAUf
+__global__ void pressureFluxKernel
+(
+    const int nAll,
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const int* __restrict__ bCells,
+    const double* __restrict__ pUpper,
+    const double* __restrict__ ic,
+    const double* __restrict__ bc,
+    const double* __restrict__ p,
+    const double* __restrict__ phiHbyA,
+    const double* __restrict__ phig,
+    const double* __restrict__ rAUf,
+    double* __restrict__ phi,
+    double* __restrict__ ssf
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        double flux;
+
+        if (f < nf)
+        {
+            flux = pUpper[f]*p[nei[f]] - pUpper[f]*p[own[f]];
+        }
+        else
+        {
+            const int b = f - nf;
+            flux = ic[b]*p[bCells[b]] - bc[b];
+        }
+
+        phi[f] = phiHbyA[f] + flux;
+        ssf[f] = (phig[f] + flux)/rAUf[f];
+    }
+}
+
+
+//- U = HbyA + rAU*reconstruct(ssf) of the cells,
+//  reconstruct = inv(surfaceSum(SfHat*Sf)) & surfaceSum(SfHat*ssf)
+__global__ void reconstructUKernel
+(
+    const int n,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const double* __restrict__ SfHat,
+    const double* __restrict__ ssf,
+    const TensorView invT,
+    const double* __restrict__ rAU,
+    const TensorView HbyA3,
+    TensorView U3
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double v[3] = {0, 0, 0};
+
+        for (int k = cellFacePtr[c]; k < cellFacePtr[c + 1]; k++)
+        {
+            const int f = faceOf(cellFace[k]);
+            const double s = ssf[f];
+            v[0] += SfHat[3*f]*s;
+            v[1] += SfHat[3*f + 1]*s;
+            v[2] += SfHat[3*f + 2]*s;
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            const double rec =
+                invT.c[3*i][c]*v[0]
+              + invT.c[3*i + 1][c]*v[1]
+              + invT.c[3*i + 2][c]*v[2];
+
+            U3.c[i][c] = HbyA3.c[i][c] + rAU[c]*rec;
+        }
+    }
+}
+
+
+//- U.correctBoundaryConditions(): zeroGradient faces take the cell value
+__global__ void UEvaluateKernel
+(
+    const int nb,
+    const int* __restrict__ type,
+    const int* __restrict__ bCells,
+    const TensorView U3
+)
+{
+    // U3: U of the cells (c[0..2]) and boundary faces (c[3..5])
+
+    GRID_STRIDE(b, nb)
+    {
+        if (type[b] != bcFixedValue)
+        {
+            const int c = bCells[b];
+            for (int j = 0; j < 3; j++)
+            {
+                U3.c[3 + j][b] = U3.c[j][c];
+            }
+        }
+    }
+}
+
+
+//- p = p_rgh + rho*gh of the cells and boundary faces
+__global__ void pKernel
+(
+    const int n,
+    const double* __restrict__ prgh,
+    const double* __restrict__ rho,
+    const double* __restrict__ gh,
+    double* __restrict__ p
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        p[i] = prgh[i] + rho[i]*gh[i];
+    }
+}
+
+
+//- flowRateInletVelocity with a mass flow rate and the rho field, no
+//  profile: avgU = flowRate/sum(rho*magSf) (in face order)
+__global__ void flowRateSumKernel
+(
+    const int start,
+    const int size,
+    const int nf,
+    const double* __restrict__ rhob,
+    const double* __restrict__ magSf,
+    const double flowRate,
+    double* __restrict__ avgU
+)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        double s = 0;
+        for (int b = start; b < start + size; b++)
+        {
+            s += rhob[b]*magSf[nf + b];
+        }
+        *avgU = flowRate/s;
+    }
+}
+
+
+//- U = -avgU*nf of the flowRateInletVelocity faces
+__global__ void flowRateValueKernel
+(
+    const int start,
+    const int size,
+    const int nf,
+    const double* __restrict__ SfHat,
+    const double* __restrict__ avgU,
+    double* __restrict__ Ubx,
+    double* __restrict__ Uby,
+    double* __restrict__ Ubz
+)
+{
+    GRID_STRIDE(i, size)
+    {
+        const int b = start + i;
+        const int f = nf + b;
+        const double s = (-*avgU)*1.0;
+        Ubx[b] = s*SfHat[3*f];
+        Uby[b] = s*SfHat[3*f + 1];
+        Ubz[b] = s*SfHat[3*f + 2];
+    }
+}
+
+
+//- SfHat = Sf/magSf
+__global__ void SfHatKernel
+(
+    const int nAll,
+    const double* __restrict__ Sf,
+    const double* __restrict__ magSf,
+    double* __restrict__ SfHat
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            SfHat[3*f + j] = Sf[3*f + j]/magSf[f];
         }
     }
 }
@@ -1659,6 +2264,44 @@ struct VoFSystem::Impl
     DevVector U, Ub, U0, Sdiv, Sdivc, mSource, mIc, mBc, H;
     DevArray<double> G[9], Gb[9], Td[9], Tdb[9];
     DevArray<double> divUpper, divLower, lapUpper, mUpper, mLower, mDiag, A;
+
+    // Pressure
+    DevArray<double> SfHat, invT[9], gh, ghb, ghf, phi0;
+    DevArray<int> pType;
+    DevArray<double> prgh, prghb, pp, ppb, p0, pGrad;
+    DevArray<double> rAU, rhorAU, rAUf, phiHbyA, phig, ssf;
+    DevArray<double> pLapUpper, pUpper, pIc, pBc, pDiag, pSource, avgU;
+    DevVector HbyA, HbyAb;
+    LduSystem pEqn;
+
+    //- U.correctBoundaryConditions()
+    void evaluateU()
+    {
+        TensorView t;
+        for (int j = 0; j < 3; j++)
+        {
+            t.c[j] = U[j];
+            t.c[3 + j] = Ub[j];
+            t.c[6 + j] = nullptr;
+        }
+        UEvaluateKernel<<<grid(nb), blockSize>>>
+        (
+            nb, UBcType.get(), bCells.get(), t
+        );
+        GPU_CHECK_LAUNCH();
+    }
+
+    //- H() of the momentum matrix for the current U
+    void momentumH()
+    {
+        momentumHKernel<<<grid(n), blockSize>>>
+        (
+            n, nf, cellFacePtr.get(), cellFace.get(), own.get(), nei.get(),
+            V.get(), mUpper.get(), mLower.get(), view(U, U), view(mIc, mBc),
+            view(mSource, mSource), view(H, H)
+        );
+        GPU_CHECK_LAUNCH();
+    }
 
     static TensorView view(const DevArray<double>* a)
     {
@@ -1959,6 +2602,52 @@ VoFSystem::VoFSystem(const VoFMesh& m)
         d.Gb[i].resize(d.nb);
         d.Tdb[i].resize(d.nb);
     }
+
+    // Pressure
+    d.SfHat.resize(3*std::size_t(d.nAll));
+    SfHatKernel<<<d.grid(d.nAll), blockSize>>>
+    (
+        d.nAll, d.Sf.get(), d.magSf.get(), d.SfHat.get()
+    );
+    GPU_CHECK_LAUNCH();
+    {
+        std::vector<double> h(d.n);
+        for (int i = 0; i < 9; i++)
+        {
+            for (int c = 0; c < d.n; c++) h[c] = m.reconstructInv[9*c + i];
+            d.invT[i].upload(h);
+        }
+    }
+    {
+        const std::vector<int> types
+        (
+            d.nb, static_cast<int>(VoFPressureBc::zeroGradient)
+        );
+        d.pType.upload(types);
+    }
+    for (DevArray<double>* a : {&d.gh, &d.prgh, &d.pp, &d.rAU, &d.rhorAU,
+        &d.pDiag, &d.pSource})
+    {
+        a->resize(d.n);
+    }
+    for (DevArray<double>* a : {&d.ghb, &d.prghb, &d.ppb, &d.p0, &d.pGrad,
+        &d.pIc, &d.pBc})
+    {
+        a->resize(d.nb);
+    }
+    for (DevArray<double>* a : {&d.pLapUpper, &d.pUpper})
+    {
+        a->resize(d.nf);
+    }
+    for (DevArray<double>* a : {&d.ghf, &d.phi0, &d.rAUf, &d.phiHbyA,
+        &d.phig, &d.ssf})
+    {
+        a->resize(d.nAll);
+    }
+    d.avgU.resize(1);
+    d.HbyA.resize(d.n);
+    d.HbyAb.resize(d.nb);
+    d.pEqn.setAddressing(d.n, d.nf, m.owner, m.neighbour);
 }
 
 
@@ -2337,6 +3026,7 @@ void VoFSystem::storeMomentumOld()
         copyDevice(d.U0.c[i], d.U.c[i]);
     }
     copyDevice(d.rho0, d.rho);
+    copyDevice(d.phi0, d.phi);
 }
 
 
@@ -2449,6 +3139,264 @@ void VoFSystem::momentumMatrix
         d.mDiag.get(), d.A.get(), Impl::view(d.mSource, d.H)
     );
     GPU_CHECK_LAUNCH();
+
+    d.momentumH();
+}
+
+
+void VoFSystem::updateFlowRateInlet
+(
+    const int start,
+    const int size,
+    const double flowRate
+)
+{
+    Impl& d = *impl_;
+
+    if (start < 0 || size < 0 || start + size > d.nb)
+    {
+        throw std::runtime_error("updateFlowRateInlet: faces out of range");
+    }
+
+    flowRateSumKernel<<<1, 1>>>
+    (
+        start, size, d.nf, d.rhob.get(), d.magSf.get(), flowRate,
+        d.avgU.get()
+    );
+    flowRateValueKernel<<<d.grid(size), blockSize>>>
+    (
+        start, size, d.nf, d.SfHat.get(), d.avgU.get(),
+        d.Ub[0], d.Ub[1], d.Ub[2]
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::setBuoyancy
+(
+    const double* gh,
+    const double* ghb,
+    const double* ghf
+)
+{
+    Impl& d = *impl_;
+    d.gh.upload(gh, d.n);
+    d.ghb.upload(ghb, d.nb);
+    d.ghf.upload(ghf, d.nAll);
+}
+
+
+void VoFSystem::setPrgh(const double* p_rgh, const double* p_rghb)
+{
+    Impl& d = *impl_;
+    d.prgh.upload(p_rgh, d.n);
+    d.prghb.upload(p_rghb, d.nb);
+}
+
+
+void VoFSystem::setPrghBoundary
+(
+    const VoFPressureBc* types,
+    const double* p0
+)
+{
+    Impl& d = *impl_;
+
+    std::vector<int> t(d.nb);
+    bool total = false, fixesValue = false;
+    for (int b = 0; b < d.nb; b++)
+    {
+        t[b] = static_cast<int>(types[b]);
+        total = total || types[b] == VoFPressureBc::prghTotalPressure;
+        fixesValue =
+            fixesValue
+         || types[b] == VoFPressureBc::prghTotalPressure
+         || types[b] == VoFPressureBc::fixedValue;
+    }
+
+    if (!fixesValue)
+    {
+        throw std::runtime_error
+        (
+            "setPrghBoundary: p_rgh requires a reference level, which is not"
+            " supported"
+        );
+    }
+    if (total && !p0)
+    {
+        throw std::runtime_error
+        (
+            "setPrghBoundary: prghTotalPressure faces require p0"
+        );
+    }
+
+    d.pType.upload(t);
+    if (p0) d.p0.upload(p0, d.nb);
+}
+
+
+void VoFSystem::setPhiOld(const double* phi0)
+{
+    Impl& d = *impl_;
+    d.phi0.upload(phi0, d.nAll);
+}
+
+
+void VoFSystem::pressureCorrector
+(
+    const double deltaT,
+    const double sigma,
+    const int nCorr,
+    const Controls& controls,
+    const Controls& finalControls,
+    const bool finalIter,
+    Result* results
+)
+{
+    Impl& d = *impl_;
+    const int n = d.n, nf = d.nf, nb = d.nb, nAll = d.nAll;
+
+    const double rDeltaT = 1.0/deltaT;
+
+    // The surface tension force of the current alpha1 and K
+    surfaceTensionForce(sigma);
+
+    // setrAU and rAUf
+    rAUKernel<<<d.grid(n), blockSize>>>
+    (
+        n, d.A.get(), d.rho.get(), d.rAU.get(), d.rhorAU.get()
+    );
+    rAUfKernel<<<d.grid(nAll), blockSize>>>
+    (
+        nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(), d.w.get(),
+        d.A.get(), d.rAU.get(), d.rAUf.get()
+    );
+    GPU_CHECK_LAUNCH();
+
+    for (int corr = 1; corr <= nCorr; corr++)
+    {
+        // HbyA (H of the current U)
+        if (corr > 1) d.momentumH();
+
+        HbyAKernel<<<d.grid(n + nb), blockSize>>>
+        (
+            n, nb, d.bCells.get(), d.UBcType.get(), d.A.get(), d.rAU.get(),
+            Impl::view(d.H, d.Ub), Impl::view(d.HbyA, d.HbyAb)
+        );
+
+        phiHbyAKernel<<<d.grid(nAll), blockSize>>>
+        (
+            nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(), d.w.get(),
+            d.Sf.get(), d.magSf.get(), d.nonOrthDC.get(), d.bDC.get(),
+            Impl::view(d.HbyA, d.HbyAb), Impl::view(d.U0, d.U0),
+            d.phi0.get(), d.rhorAU.get(), d.rho.get(), d.rhob.get(),
+            d.stf.get(), d.ghf.get(), d.rAUf.get(), rDeltaT, ofSmall,
+            d.phig.get(), d.phiHbyA.get()
+        );
+
+        // constrainPressure and the p_rgh boundary update
+        pressureBcKernel<<<d.grid(nb), blockSize>>>
+        (
+            nb, nf, d.pType.get(), d.Sf.get(), d.magSf.get(),
+            d.phiHbyA.get(), d.phi.get(), d.rAUf.get(), d.rhob.get(),
+            d.ghf.get(), d.p0.get(), d.Ub[0], d.Ub[1], d.Ub[2],
+            d.pGrad.get(), d.prghb.get()
+        );
+
+        // p_rgh equation
+        pressureFaceKernel<<<d.grid(nf), blockSize>>>
+        (
+            nf, d.magSf.get(), d.nonOrthDC.get(), d.rAUf.get(),
+            d.pLapUpper.get(), d.pUpper.get()
+        );
+        pressureBoundaryKernel<<<d.grid(nb), blockSize>>>
+        (
+            nb, nf, d.pType.get(), d.magSf.get(), d.bDC.get(),
+            d.rAUf.get(), d.pGrad.get(), d.prghb.get(), d.pIc.get(),
+            d.pBc.get()
+        );
+        pressureCellKernel<<<d.grid(n), blockSize>>>
+        (
+            n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.V.get(),
+            d.pLapUpper.get(), d.phiHbyA.get(), d.pIc.get(), d.pBc.get(),
+            d.pDiag.get(), d.pSource.get()
+        );
+        GPU_CHECK_LAUNCH();
+
+        d.pEqn.setCoeffs(d.pDiag.get(), d.pUpper.get(), nullptr, true);
+
+        const bool isFinal = finalIter && corr == nCorr;
+
+        const Result res = d.pEqn.solve
+        (
+            Method::PCG, d.prgh.get(), d.pSource.get(),
+            isFinal ? finalControls : controls, true
+        );
+        if (results) results[corr - 1] = res;
+
+        pressureEvaluateKernel<<<d.grid(nb), blockSize>>>
+        (
+            nb, d.pType.get(), d.bCells.get(), d.bDC.get(), d.pGrad.get(),
+            d.prgh.get(), d.prghb.get()
+        );
+
+        // phi and U
+        pressureFluxKernel<<<d.grid(nAll), blockSize>>>
+        (
+            nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(),
+            d.pUpper.get(), d.pIc.get(), d.pBc.get(), d.prgh.get(),
+            d.phiHbyA.get(), d.phig.get(), d.rAUf.get(), d.phi.get(),
+            d.ssf.get()
+        );
+        reconstructUKernel<<<d.grid(n), blockSize>>>
+        (
+            n, d.cellFacePtr.get(), d.cellFace.get(), d.SfHat.get(),
+            d.ssf.get(), Impl::view(d.invT), d.rAU.get(),
+            Impl::view(d.HbyA, d.HbyA), Impl::view(d.U, d.U)
+        );
+        GPU_CHECK_LAUNCH();
+
+        d.evaluateU();
+    }
+
+    // p = p_rgh + rho*gh
+    pKernel<<<d.grid(n), blockSize>>>
+    (
+        n, d.prgh.get(), d.rho.get(), d.gh.get(), d.pp.get()
+    );
+    pKernel<<<d.grid(nb), blockSize>>>
+    (
+        nb, d.prghb.get(), d.rhob.get(), d.ghb.get(), d.ppb.get()
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::getU(double* U, double* Ub) const
+{
+    impl_->U.download(U);
+    impl_->Ub.download(Ub);
+}
+
+
+void VoFSystem::getPhi(double* phi) const
+{
+    impl_->phi.download(phi);
+}
+
+
+void VoFSystem::getPressure
+(
+    double* p_rgh,
+    double* p_rghb,
+    double* p,
+    double* pb
+) const
+{
+    impl_->prgh.download(p_rgh);
+    impl_->prghb.download(p_rghb);
+    impl_->pp.download(p);
+    impl_->ppb.download(pb);
 }
 
 

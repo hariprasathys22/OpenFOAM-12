@@ -47,7 +47,13 @@ Description
 #include "fvcGrad.H"
 #include "fvcFlux.H"
 #include "fvcSnGrad.H"
+#include "fvcSurfaceIntegrate.H"
 #include "surfaceInterpolate.H"
+#include "fixedFluxPressureFvPatchScalarField.H"
+#include "flowRateInletVelocityFvPatchVectorField.H"
+#include "Function1.H"
+#include "OStringStream.H"
+#include "IStringStream.H"
 
 #include "gpuVoFSystem.H"
 #include "gpuLduSystem.H"
@@ -234,6 +240,76 @@ std::vector<gpuLinearSolvers::VoFBc> vectorBcTypes
 }
 
 
+//- Dictionary of the entries written by a patch field
+template<class PatchField>
+dictionary patchDict(const PatchField& pf)
+{
+    OStringStream os;
+    pf.write(os);
+    IStringStream is(os.str());
+    return dictionary(is);
+}
+
+
+//- Boundary condition types of p_rgh and p0 of the prghTotalPressure
+//  faces on the GPU patches
+void pressureBc
+(
+    const volScalarField& p,
+    const labelList& patches,
+    std::vector<gpuLinearSolvers::VoFPressureBc>& types,
+    std::vector<scalar>& p0
+)
+{
+    forAll(patches, i)
+    {
+        const fvPatchScalarField& pf = p.boundaryField()[patches[i]];
+
+        gpuLinearSolvers::VoFPressureBc t =
+            gpuLinearSolvers::VoFPressureBc::zeroGradient;
+        scalarField pp0(pf.size(), 0);
+
+        if (isA<fixedFluxPressureFvPatchScalarField>(pf))
+        {
+            t = gpuLinearSolvers::VoFPressureBc::fixedFluxPressure;
+        }
+        else if (pf.type() == "prghTotalPressure")
+        {
+            const dictionary dict(patchDict(pf));
+            if
+            (
+                dict.lookupOrDefault<word>("psi", "none") != "none"
+             || dict.lookupOrDefault<word>("rho", "rho") != "rho"
+             || dict.lookupOrDefault<word>("U", "U") != "U"
+             || dict.lookupOrDefault<word>("phi", "phi") != "phi"
+            )
+            {
+                FatalErrorInFunction
+                    << "prghTotalPressure of patch " << pf.patch().name()
+                    << " must use psi none, rho, U and phi"
+                    << exit(FatalError);
+            }
+            t = gpuLinearSolvers::VoFPressureBc::prghTotalPressure;
+            pp0 = scalarField("p0", dict, pf.size());
+        }
+        else if (isA<fixedValueFvPatchScalarField>(pf))
+        {
+            t = gpuLinearSolvers::VoFPressureBc::fixedValue;
+        }
+        else if (!isA<zeroGradientFvPatchScalarField>(pf))
+        {
+            FatalErrorInFunction
+                << p.name() << " boundary condition " << pf.type()
+                << " of patch " << pf.patch().name()
+                << " is not supported" << exit(FatalError);
+        }
+
+        types.insert(types.end(), pf.size(), t);
+        p0.insert(p0.end(), pp0.begin(), pp0.end());
+    }
+}
+
+
 //- Values of the patch fields of a FieldField (e.g. fvMatrix
 //  internalCoeffs) on the GPU patches
 template<class Type>
@@ -361,6 +437,14 @@ int main(int argc, char *argv[])
         " includes the difference of the linear solvers (default 1e-10)"
     );
 
+    argList::addOption
+    (
+        "pressureTolerance",
+        "scalar",
+        "maximum relative difference of the pressure corrector to pass,"
+        " which includes the difference of the p_rgh solvers (default 5e-8)"
+    );
+
     #include "setRootCase.H"
     #include "createTime.H"
 
@@ -373,6 +457,11 @@ int main(int argc, char *argv[])
     (
         "mulesTolerance",
         1e-10
+    );
+    const scalar pressureTolerance = args.optionLookupOrDefault<scalar>
+    (
+        "pressureTolerance",
+        5e-8
     );
 
     // Create the region meshes and solvers as foamMultiRun
@@ -482,6 +571,13 @@ int main(int argc, char *argv[])
     gm.weights = mesh.weights().primitiveField().begin();
     gm.nonOrthDeltaCoeffs = nonOrthDC.data();
     gm.boundaryDeltaCoeffs = bDeltaCoeffs.data();
+
+    // As fvc::reconstruct
+    const volTensorField reconstructInv
+    (
+        inv(fvc::surfaceSum((mesh.Sf()/mesh.magSf())*mesh.Sf()))
+    );
+    gm.reconstructInv = ptr(reconstructInv.primitiveField());
 
     const label n = mesh.nCells();
     const label nAll = Sf.size();
@@ -979,11 +1075,218 @@ int main(int argc, char *argv[])
         << ": largest relative difference " << worstMomentum
         << " (tolerance " << tolerance << ")" << nl << endl;
 
+    // Pressure corrector: GPU from the state after momentumPredictor, then
+    // OpenFOAM incompressibleVoFEnergy::pressureCorrector
+    const volScalarField& p_rgh = mesh.lookupObject<volScalarField>("p_rgh");
+    const volScalarField& pRef = mesh.lookupObject<volScalarField>("p");
+
+    // The old-time phi as created by ddtCorr in the pressure corrector
+    const_cast<surfaceScalarField&>(phi).oldTime();
+
+    const label nCorr =
+        mesh.solution().dict().subDict("PIMPLE").lookup<label>("nCorrectors");
+
+    std::vector<gpuLinearSolvers::Result> pResults(nCorr);
+    std::vector<scalar> Uin_gpu(3*n), Ubin_gpu(3*nb);
+    std::vector<scalar> U_gpu(3*n), Ub_gpu(3*nb), phi_gpu(nAll);
+    std::vector<scalar> prgh_gpu(n), prghb_gpu(nb), p_gpu(n), pb_gpu(nb);
+
+    try
+    {
+        gpuLinearSolvers::VoFSystem& gpu = *gpuPtr;
+
+        // flowRateInletVelocity (mass flow rate) on the GPU
+        label start = 0;
+        forAll(patches, i)
+        {
+            const fvPatchVectorField& Up = U.boundaryField()[patches[i]];
+
+            if (isA<flowRateInletVelocityFvPatchVectorField>(Up))
+            {
+                const dictionary dict(patchDict(Up));
+
+                if
+                (
+                    !dict.found("massFlowRate")
+                 || dict.found("profile")
+                 || dict.found("alpha")
+                )
+                {
+                    FatalErrorInFunction
+                        << "flowRateInletVelocity of patch "
+                        << Up.patch().name()
+                        << " must specify a massFlowRate without profile"
+                        << " or alpha" << exit(FatalError);
+                }
+
+                const autoPtr<Function1<scalar>> flowRate
+                (
+                    Function1<scalar>::New
+                    (
+                        "massFlowRate",
+                        dimTime,
+                        dimMass/dimTime,
+                        dict
+                    )
+                );
+
+                gpu.updateFlowRateInlet
+                (
+                    start,
+                    Up.size(),
+                    flowRate->value(runTime.value())
+                );
+            }
+
+            start += Up.size();
+        }
+        gpu.getU(Uin_gpu.data(), Ubin_gpu.data());
+
+        std::vector<gpuLinearSolvers::VoFPressureBc> pTypes;
+        std::vector<scalar> p0;
+        pressureBc(p_rgh, patches, pTypes, p0);
+
+        gpu.setPhiOld(allFaces(phi.oldTime(), patches).data());
+        gpu.setPrgh
+        (
+            p_rgh.primitiveField().begin(),
+            boundaryValues(p_rgh, patches).data()
+        );
+        gpu.setPrghBoundary(pTypes.data(), p0.data());
+        {
+            const volScalarField& gh = mesh.lookupObject<volScalarField>("gh");
+            const surfaceScalarField& ghf =
+                mesh.lookupObject<surfaceScalarField>("ghf");
+            gpu.setBuoyancy
+            (
+                gh.primitiveField().begin(),
+                boundaryValues(gh, patches).data(),
+                allFaces(ghf, patches).data()
+            );
+        }
+
+        const dictionary& pDict = mesh.solution().solverDict("p_rgh");
+        const dictionary& pFinalDict =
+            mesh.solution().solverDict("p_rghFinal");
+
+        gpu.pressureCorrector
+        (
+            runTime.deltaTValue(),
+            sigma,
+            nCorr,
+            gpuSolverControls(pDict, "p_rgh", gpuLinearSolvers::Method::PCG),
+            gpuSolverControls
+            (
+                pFinalDict,
+                "p_rghFinal",
+                gpuLinearSolvers::Method::PCG
+            ),
+            false,
+            pResults.data()
+        );
+
+        gpu.getU(U_gpu.data(), Ub_gpu.data());
+        gpu.getPhi(phi_gpu.data());
+        gpu.getPressure
+        (
+            prgh_gpu.data(),
+            prghb_gpu.data(),
+            p_gpu.data(),
+            pb_gpu.data()
+        );
+    }
+    catch (const std::exception& e)
+    {
+        FatalErrorInFunction
+            << "GPU pressure corrector failed:" << nl << "    " << e.what()
+            << exit(FatalError);
+    }
+
+    Info<< "Inlet velocity (flowRateInletVelocity)" << endl;
+    scalar worstInlet = compare
+    (
+        "U boundary",
+        ptr(boundaryValues(U, patches)),
+        Ubin_gpu.data(),
+        3*nb
+    );
+
+    Info<< nl << "Pressure corrector" << nl << endl;
+    solvers[fluidi].pressureCorrector();
+
+    Info<< nl;
+    for (label i = 0; i < nCorr; i++)
+    {
+        Info<< "GPU p_rgh corrector " << i + 1 << ": initial residual "
+            << pResults[i].initialResidual << ", final residual "
+            << pResults[i].finalResidual << ", iterations "
+            << pResults[i].nIterations << endl;
+    }
+
+    Info<< nl << "Pressure corrector (nCorrectors " << nCorr << ")" << endl;
+    scalar worstPressure = 0;
+    worstPressure = max
+    (
+        worstPressure,
+        compare("U", ptr(U.primitiveField()), U_gpu.data(), 3*n)
+    );
+    worstPressure = max
+    (
+        worstPressure,
+        compare
+        (
+            "U boundary",
+            ptr(boundaryValues(U, patches)),
+            Ub_gpu.data(),
+            3*nb
+        )
+    );
+    {
+        const std::vector<scalar> ref(allFaces(phi, patches));
+        worstPressure = max
+        (
+            worstPressure,
+            compare("phi", ref.data(), phi_gpu.data(), nAll)
+        );
+    }
+    worstPressure = max
+    (
+        worstPressure,
+        compare("p_rgh", p_rgh.primitiveField().begin(), prgh_gpu.data(), n)
+    );
+    {
+        const std::vector<scalar> ref(boundaryValues(p_rgh, patches));
+        worstPressure = max
+        (
+            worstPressure,
+            compare("p_rgh boundary", ref.data(), prghb_gpu.data(), nb)
+        );
+    }
+    worstPressure = max
+    (
+        worstPressure,
+        compare("p", pRef.primitiveField().begin(), p_gpu.data(), n)
+    );
+    {
+        const std::vector<scalar> ref(boundaryValues(pRef, patches));
+        worstPressure = max
+        (
+            worstPressure,
+            compare("p boundary", ref.data(), pb_gpu.data(), nb)
+        );
+    }
+
+    Info<< nl << (worstPressure <= pressureTolerance ? "PASSED" : "FAILED")
+        << ": largest relative difference " << worstPressure
+        << " (tolerance " << pressureTolerance << ")" << nl << endl;
+
     const bool passed =
         worst <= tolerance
      && worstMules <= mulesTolerance
      && worstInterface <= tolerance
-     && worstMomentum <= tolerance;
+     && worstMomentum <= tolerance
+     && worstInlet <= tolerance
+     && worstPressure <= pressureTolerance;
 
     return passed ? 0 : 1;
 }

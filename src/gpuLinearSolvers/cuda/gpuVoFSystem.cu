@@ -1212,6 +1212,98 @@ __global__ void productKernel
 }
 
 
+//- Function1s::Table::value with linear interpolation and clamped bounds
+//  (as gpuSolidificationSystem)
+__device__ inline double tableValue
+(
+    const int n,
+    const double* __restrict__ x,
+    const double* __restrict__ y,
+    const double t
+)
+{
+    int low = 0;
+    int high = n - 1;
+    while (high - low > 1)
+    {
+        const int mid = (low + high)/2;
+        if (x[mid] < t) low = mid;
+        else high = mid;
+    }
+
+    int i;
+    if (x[high] < t) i = high;
+    else if (x[low] < t) i = low;
+    else i = -1;
+
+    double r = 0;
+
+    if (i == -1)
+    {
+        r += 1.0*y[0];
+    }
+    else if (i == n - 1)
+    {
+        r += 1.0*y[n - 1];
+    }
+    else
+    {
+        const double f = (t - x[i])/(x[i + 1] - x[i]);
+        r += (1 - f)*y[i];
+        r += f*y[i + 1];
+    }
+
+    return r;
+}
+
+
+//- Density model of a phase
+struct DensityModel
+{
+    int nTable;
+    const double* x;
+    const double* y;
+    double rho;
+    double beta;
+    double TRef;
+};
+
+
+__device__ inline double phaseRho(const DensityModel& m, const double T)
+{
+    return
+        m.nTable > 0
+      ? tableValue(m.nTable, m.x, m.y, T)
+      : m.rho*(1.0 - m.beta*(T - m.TRef));
+}
+
+
+//- Mixture density alpha1*rho1(T1) + alpha2*rho2(T2), alpha2 = 1 - alpha1
+__global__ void mixtureDensityKernel
+(
+    const int n,
+    const double* __restrict__ alpha1,
+    const double* __restrict__ T1,
+    const double* __restrict__ T2,
+    const DensityModel m1,
+    const DensityModel m2,
+    const bool TDependent,
+    double* __restrict__ rho
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        const double a1 = alpha1[i];
+        const double a2 = 1 - a1;
+
+        rho[i] =
+            TDependent
+          ? a1*phaseRho(m1, T1[i]) + a2*phaseRho(m2, T2[i])
+          : a1*m1.rho + a2*m2.rho;
+    }
+}
+
+
 //- devTauCorr = -(gamma)*dev2(T(grad(U))), gamma = rho*nu
 __global__ void devTauCorrKernel
 (
@@ -2204,6 +2296,52 @@ __global__ void SfHatKernel
     }
 }
 
+
+//- Atomic max of non-negative doubles (ordered as their bit patterns)
+__device__ inline void atomicMaxNonNeg(double* addr, const double v)
+{
+    atomicMax
+    (
+        reinterpret_cast<unsigned long long*>(addr),
+        static_cast<unsigned long long>(__double_as_longlong(v))
+    );
+}
+
+
+//- Courant numbers: r[0] = max(sumPhi/V), r[1] = max(nearInterface*sumPhi/V),
+//  r[2] = sum(sumPhi), r[3] = sum(nearInterface*sumPhi), r[4] = sum(V)
+__global__ void courantKernel
+(
+    const int n,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const double* __restrict__ V,
+    const double* __restrict__ alpha,
+    const double* __restrict__ phi,
+    double* __restrict__ r
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        double s = 0;
+        for (int k = cellFacePtr[c]; k < cellFacePtr[c + 1]; k++)
+        {
+            s += fabs(phi[faceOf(cellFace[k])]);
+        }
+
+        const double a = alpha[c];
+        const double ni =
+            ((a - 0.01) >= 0 ? 1.0 : 0.0)*((0.99 - a) >= 0 ? 1.0 : 0.0);
+        const double sa = ni*s;
+
+        atomicMaxNonNeg(r, s/V[c]);
+        atomicMaxNonNeg(r + 1, sa/V[c]);
+        atomicAdd(r + 2, s);
+        atomicAdd(r + 3, sa);
+        atomicAdd(r + 4, V[c]);
+    }
+}
+
 } // End anonymous namespace
 
 
@@ -2257,6 +2395,12 @@ struct VoFSystem::Impl
 
     // Mixture
     DevArray<double> nu, nub, rho, rhob, rho0, gamma, gammab, rhoPhiF;
+    DevArray<double> rhoTableX[2], rhoTableY[2];
+    DensityModel densityModel[2] =
+    {
+        {0, nullptr, nullptr, 0, 0, 0},
+        {0, nullptr, nullptr, 0, 0, 0}
+    };
 
     // Momentum
     DevArray<double> Cf;
@@ -3000,6 +3144,146 @@ void VoFSystem::setRhoOld(const double* rho0)
 {
     Impl& d = *impl_;
     d.rho0.upload(rho0, d.n);
+}
+
+
+void VoFSystem::setDensityModel
+(
+    const int k,
+    const double rho,
+    const double beta,
+    const double TRef,
+    const int nTable,
+    const double* tableT,
+    const double* tableRho
+)
+{
+    Impl& d = *impl_;
+
+    if (k < 0 || k > 1)
+    {
+        throw std::runtime_error("setDensityModel: phase index out of range");
+    }
+
+    DensityModel& m = d.densityModel[k];
+    m.rho = rho;
+    m.beta = beta;
+    m.TRef = TRef;
+    m.nTable = std::max(nTable, 0);
+
+    if (m.nTable)
+    {
+        d.rhoTableX[k].upload(tableT, m.nTable);
+        d.rhoTableY[k].upload(tableRho, m.nTable);
+    }
+
+    m.x = d.rhoTableX[k].get();
+    m.y = d.rhoTableY[k].get();
+}
+
+
+void VoFSystem::mixtureDensity
+(
+    const double* T1,
+    const double* T1b,
+    const double* T2,
+    const double* T2b
+)
+{
+    Impl& d = *impl_;
+
+    // As incompressibleThermalTwoPhaseVoFMixture::correct()
+    const double small = ofSmall;
+    const bool TDependent =
+        d.densityModel[0].nTable > 0
+     || d.densityModel[1].nTable > 0
+     || std::fabs(d.densityModel[0].beta) > small
+     || std::fabs(d.densityModel[1].beta) > small;
+
+    mixtureDensityKernel<<<d.grid(d.n), blockSize>>>
+    (
+        d.n, d.alpha.get(), T1, T2, d.densityModel[0], d.densityModel[1],
+        TDependent, d.rho.get()
+    );
+    mixtureDensityKernel<<<d.grid(d.nb), blockSize>>>
+    (
+        d.nb, d.alphab.get(), T1b, T2b, d.densityModel[0],
+        d.densityModel[1], TDependent, d.rhob.get()
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::flowFields(const double* ptrs[8]) const
+{
+    const Impl& d = *impl_;
+    ptrs[0] = d.alpha.get();
+    ptrs[1] = d.alphab.get();
+    ptrs[2] = d.alphaPhi1.get();
+    ptrs[3] = d.alphaPhi2.get();
+    ptrs[4] = d.phi.get();
+    ptrs[5] = d.gradAlpha[0];
+    ptrs[6] = d.gradAlpha[1];
+    ptrs[7] = d.gradAlpha[2];
+}
+
+
+void VoFSystem::getRho(double* rho, double* rhob) const
+{
+    impl_->rho.download(rho);
+    impl_->rhob.download(rhob);
+}
+
+
+void VoFSystem::storeRhoOld()
+{
+    Impl& d = *impl_;
+    copyDevice(d.rho0, d.rho);
+}
+
+
+void VoFSystem::zeroFluxes()
+{
+    Impl& d = *impl_;
+    for (DevArray<double>* a : {&d.phi, &d.alphaPhi1, &d.alphaPhi2,
+        &d.rhoPhiF})
+    {
+        fillKernel<<<d.grid(d.nAll), blockSize>>>(d.nAll, 0.0, a->get());
+    }
+    GPU_CHECK_LAUNCH();
+}
+
+
+void VoFSystem::courantNumbers
+(
+    double& CoMax,
+    double& CoMean,
+    double& alphaCoMax,
+    double& alphaCoMean
+) const
+{
+    const Impl& d = *impl_;
+
+    DevArray<double> r;
+    r.upload(std::vector<double>(5, 0.0));
+
+    courantKernel<<<d.grid(d.n), blockSize>>>
+    (
+        d.n, d.cellFacePtr.get(), d.cellFace.get(), d.V.get(),
+        d.alpha.get(), d.phi.get(), r.get()
+    );
+    GPU_CHECK_LAUNCH();
+
+    double h[5];
+    GPU_CHECK
+    (
+        cudaMemcpy(h, r.get(), 5*sizeof(double), cudaMemcpyDeviceToHost)
+    );
+
+    CoMax = h[0];
+    alphaCoMax = h[1];
+    CoMean = h[2]/h[4];
+    alphaCoMean = h[3]/h[4];
 }
 
 

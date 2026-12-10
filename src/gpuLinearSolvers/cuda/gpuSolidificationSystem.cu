@@ -71,6 +71,7 @@ constexpr int blockSize = 256;
 constexpr int bcFixedValue = static_cast<int>(EnergyBc::fixedValue);
 constexpr int bcZeroGradient = static_cast<int>(EnergyBc::zeroGradient);
 constexpr int bcCoupled = static_cast<int>(EnergyBc::coupled);
+constexpr int bcInletOutlet = static_cast<int>(EnergyBc::inletOutlet);
 
 
 template<class T>
@@ -362,17 +363,22 @@ __global__ void coupledRefValueKernel
 
 
 //- Boundary coefficients of
-//  ddt(C, T) + div(0, T) - Sp(0, T) - laplacian(kappaEff, T) + Sp(Kint, T)
-//  (zero contributions of the flux terms omitted)
+//  ddt(C, T) + div(F, T) - Sp(contErr, T) - laplacian(kappaEff, T)
+//  + Sp(Kint, T): upwind div internal/boundary coefficients (F null: zero
+//  flux) minus those of the laplacian
 __global__ void fluidBoundaryKernel
 (
     const int nb,
+    const int nf,
     const int* __restrict__ type,
     const double* __restrict__ gammaB,
     const double* __restrict__ dcB,
     const double* __restrict__ Tb,
     const double* __restrict__ vf,
     const double* __restrict__ refValue,
+    const double* __restrict__ F,
+    const double* __restrict__ ioVf,
+    const double* __restrict__ ioRef,
     double* __restrict__ ic,
     double* __restrict__ bc
 )
@@ -381,31 +387,43 @@ __global__ void fluidBoundaryKernel
     {
         const double pG = gammaB[b];
         const double dc = dcB[b];
+        const int t = type[b];
 
-        switch (type[b])
+        // Laplacian gradient coefficients times gamma, value coefficients
+        double icL, bcL, vic, vbc;
+
+        if (t == bcFixedValue)
         {
-            case bcFixedValue:
-            {
-                // -(pG*(-dc)), -((-pG)*(dc*Tb))
-                ic[b] = pG*dc;
-                bc[b] = pG*(dc*Tb[b]);
-                break;
-            }
-            case bcCoupled:
-            {
-                // mixed: gradientInternalCoeffs -vf*dc,
-                // gradientBoundaryCoeffs vf*dc*refValue + (1 - vf)*refGrad
-                const double v = vf[b];
-                ic[b] = pG*(v*dc);
-                bc[b] = pG*((v*dc)*refValue[b] + (1.0 - v)*0.0);
-                break;
-            }
-            default:
-            {
-                ic[b] = 0;
-                bc[b] = 0;
-            }
+            icL = pG*(-dc);
+            bcL = (-pG)*(dc*Tb[b]);
+            vic = 0;
+            vbc = Tb[b];
         }
+        else if (t == bcCoupled || t == bcInletOutlet)
+        {
+            // mixed: gradientInternalCoeffs -vf*dc,
+            // gradientBoundaryCoeffs vf*dc*refValue + (1 - vf)*refGrad,
+            // valueInternalCoeffs 1 - vf,
+            // valueBoundaryCoeffs vf*refValue + (1 - vf)*refGrad/dc
+            const double v = t == bcCoupled ? vf[b] : ioVf[b];
+            const double r = t == bcCoupled ? refValue[b] : ioRef[b];
+            icL = pG*((-v)*dc);
+            bcL = (-pG)*((v*dc)*r + (1.0 - v)*0.0);
+            vic = 1.0 - v;
+            vbc = v*r + ((1.0 - v)*0.0)/dc;
+        }
+        else
+        {
+            icL = pG*0.0;
+            bcL = (-pG)*0.0;
+            vic = 1;
+            vbc = 0;
+        }
+
+        const double Fb = F ? F[nf + b] : 0.0;
+
+        ic[b] = Fb*vic - icL;
+        bc[b] = (-Fb)*vbc - bcL;
     }
 }
 
@@ -421,9 +439,14 @@ __global__ void fluidAssembleKernel
     const int* __restrict__ cellFace,
     const double* __restrict__ V,
     const double* __restrict__ C,
+    const double* __restrict__ C0,
     const double* __restrict__ T0,
+    const double* __restrict__ F,
+    const double* __restrict__ contErr,
     const double* __restrict__ lapDiag,
     const double* __restrict__ lapUpper,
+    const double* __restrict__ upper,
+    const double* __restrict__ lower,
     const double* __restrict__ KintV,
     const double* __restrict__ Kint,
     const double* __restrict__ Tother,
@@ -456,10 +479,39 @@ __global__ void fluidAssembleKernel
     {
         const double Vc = V[c];
 
-        // EulerDdtScheme::fvmDdt(rho, vf), C.oldTime() == C
-        const double rC = rDeltaT*C[c];
-        double D = rC*Vc;
-        double S = (rC*T0[c])*Vc;
+        const int k0 = cellFacePtr[c];
+        const int k1 = cellFacePtr[c + 1];
+
+        // EulerDdtScheme::fvmDdt(rho, vf)
+        double D = (rDeltaT*C[c])*Vc;
+        double S = ((rDeltaT*C0[c])*T0[c])*Vc;
+
+        if (F)
+        {
+            // + fvm::div(F, T) (upwind): negSumDiag of the convection matrix
+            double divD = 0;
+            for (int k = k0; k < k1; k++)
+            {
+                const int code = cellFace[k];
+                const int f = faceOf(code);
+                if (f >= nf) break;
+
+                const double l = (-(F[f] >= 0 ? 1.0 : 0.0))*F[f];
+
+                if (code >= 0)
+                {
+                    divD -= l;
+                }
+                else
+                {
+                    divD -= l + F[f];
+                }
+            }
+            D = D + divD;
+
+            // - fvm::Sp(contErr, T)
+            D = D - Vc*contErr[c];
+        }
 
         // - fvm::laplacian(kappaEff, T): diag -= negSumDiag
         D = D - lapDiag[c];
@@ -500,20 +552,32 @@ __global__ void fluidAssembleKernel
             Qmax = fmax(Qmax, Q);
         }
 
-        const int k0 = cellFacePtr[c];
-        const int k1 = cellFacePtr[c + 1];
-
         if (relax > 0)
         {
             // fvMatrix::relax(alpha)
             const double D0 = D;
 
-            // lduMatrix::sumMagOffDiag, off-diagonal = -lapUpper
+            // lduMatrix::sumMagOffDiag: |upper| for the owner, |lower| for
+            // the neighbour (frozen flow: both -lapUpper)
             double sumOff = 0;
             for (int k = k0; k < k1; k++)
             {
-                const int f = faceOf(cellFace[k]);
-                if (f < nf) sumOff += fabs(-lapUpper[f]);
+                const int code = cellFace[k];
+                const int f = faceOf(code);
+                if (f >= nf) continue;
+
+                if (!upper)
+                {
+                    sumOff += fabs(-lapUpper[f]);
+                }
+                else if (code >= 0)
+                {
+                    sumOff += fabs(upper[f]);
+                }
+                else
+                {
+                    sumOff += fabs(lower[f]);
+                }
             }
 
             for (int k = k0; k < k1; k++)
@@ -571,6 +635,8 @@ __global__ void fluidEvaluateKernel
     const double* __restrict__ dcB,
     const double* __restrict__ vf,
     const double* __restrict__ refValue,
+    const double* __restrict__ ioVf,
+    const double* __restrict__ ioRef,
     const double* __restrict__ T,
     double* __restrict__ Tb
 )
@@ -589,6 +655,14 @@ __global__ void fluidEvaluateKernel
                 const double v = vf[b];
                 Tb[b] =
                     v*refValue[b]
+                  + (1.0 - v)*(T[bCells[b]] + 0.0/dcB[b]);
+                break;
+            }
+            case bcInletOutlet:
+            {
+                const double v = ioVf[b];
+                Tb[b] =
+                    v*ioRef[b]
                   + (1.0 - v)*(T[bCells[b]] + 0.0/dcB[b]);
                 break;
             }
@@ -720,6 +794,268 @@ __global__ void solidFractionKernel
         const double f = solidFraction(nTable, tX, tY, T[c]);
         alphaSolid[c] = w[c]*f;
         alphaLiquid[c] = w[c]*(1 - f);
+    }
+}
+
+
+// * * * * * * * * * * * * * * * Filling kernels * * * * * * * * * * * * * * //
+
+//- Two-element array of device pointers (one per phase)
+struct PhasePtr
+{
+    double* p[2];
+};
+
+
+//- Cell coefficients of the filling mode (mixture.correct() and the
+//  thermophysicalPredictor fields of the cells):
+//    C_k = min(max(alpha_k, alphaSmall), 1)*rho_k*Cp_k
+//    aEff_k = max(alpha_k, alphaSmall)
+//    Kint = hInterface*mag(grad(alpha1)), KintV = V*Kint
+//    fixMask: bit 0 alpha1 < alphaSmall, bit 1 alpha2 < alphaSmall
+//    w = max(0, min(1, alpha1))
+__global__ void fillingCellKernel
+(
+    const int n,
+    const double* __restrict__ alpha1,
+    const double* __restrict__ gx,
+    const double* __restrict__ gy,
+    const double* __restrict__ gz,
+    const double* __restrict__ V,
+    const double rho1,
+    const double Cp1,
+    const double rho2,
+    const double Cp2,
+    const double alphaSmall,
+    const double hInterface,
+    PhasePtr C,
+    PhasePtr aEff,
+    double* __restrict__ Kint,
+    double* __restrict__ KintV,
+    unsigned char* __restrict__ fixMask,
+    double* __restrict__ w
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        const double a1 = alpha1[c];
+        const double a2 = 1 - a1;
+
+        C.p[0][c] = foamMin(foamMax(a1, alphaSmall), 1.0)*rho1*Cp1;
+        C.p[1][c] = foamMin(foamMax(a2, alphaSmall), 1.0)*rho2*Cp2;
+
+        aEff.p[0][c] = foamMax(a1, alphaSmall);
+        aEff.p[1][c] = foamMax(a2, alphaSmall);
+
+        const double x = gx[c], y = gy[c], z = gz[c];
+        const double K = hInterface*::sqrt(x*x + y*y + z*z);
+        Kint[c] = K;
+        KintV[c] = V[c]*K;
+
+        unsigned char m = 0;
+        if (a1 < alphaSmall) m |= 1;
+        if (a2 < alphaSmall) m |= 2;
+        fixMask[c] = m;
+
+        w[c] = foamMax(0.0, foamMin(1.0, a1));
+    }
+}
+
+
+//- Boundary coefficients of the filling mode: aEff_k of the boundary faces,
+//  the mixture kappa = a*kappa1 + (1 - a)*kappa2 (a = alpha1 limited to
+//  [0, 1]), the coupledTemperature valueFraction of the fluid faces
+//  kdNbr/(kappa*deltaCoeffs + kdNbr) and the inletOutlet valueFraction
+//  1 - pos0(phi)
+__global__ void fillingBoundaryKernel
+(
+    const int nb,
+    const int nf,
+    const double* __restrict__ alpha1b,
+    const double* __restrict__ phi,
+    const int* __restrict__ type0,
+    const double* __restrict__ dcB,
+    const double* __restrict__ kdN,
+    const double kappa1,
+    const double kappa2,
+    const double alphaSmall,
+    PhasePtr aEffb,
+    double* __restrict__ kappaB,
+    double* __restrict__ vf,
+    double* __restrict__ ioVf
+)
+{
+    GRID_STRIDE(b, nb)
+    {
+        const double a1 = alpha1b[b];
+        const double a2 = 1 - a1;
+
+        aEffb.p[0][b] = foamMax(a1, alphaSmall);
+        aEffb.p[1][b] = foamMax(a2, alphaSmall);
+
+        const double la = foamMin(foamMax(a1, 0.0), 1.0);
+        const double kappa = la*kappa1 + (1 - la)*kappa2;
+        kappaB[b] = kappa;
+
+        if (type0[b] == bcCoupled)
+        {
+            const double k = kdN[b];
+            vf[b] = k/(kappa*dcB[b] + k);
+        }
+
+        ioVf[b] = 1.0 - (phi[nf + b] >= 0 ? 1.0 : 0.0);
+    }
+}
+
+
+//- coupledTemperature of the solid faces from the fluid mixture kappa:
+//  kdNbr = kappa_fluid*deltaCoeffs_fluid of the mapped fluid face,
+//  valueFraction = kdNbr/(kappa*deltaCoeffs + kdNbr)
+__global__ void solidCouplingKernel
+(
+    const int nbs,
+    const int* __restrict__ type,
+    const int* __restrict__ nbrFace,
+    const double* __restrict__ kd,
+    const double* __restrict__ fluidKappaB,
+    const double* __restrict__ fluidDcB,
+    double* __restrict__ kdN,
+    double* __restrict__ vf
+)
+{
+    GRID_STRIDE(b, nbs)
+    {
+        if (type[b] == bcCoupled)
+        {
+            const int fb = nbrFace[b];
+            const double k = fluidKappaB[fb]*fluidDcB[fb];
+            kdN[b] = k;
+            vf[b] = k/(kd[b] + k);
+        }
+    }
+}
+
+
+//- Face coefficients of the filling mode: the energy fluxes
+//  F_k = alphaPhi_k*rho_k*Cp_k of all faces, the laplacian upper
+//  nonOrthDeltaCoeffs*kappa_k*min(aEff_k(own), aEff_k(nei))*magSf of the
+//  internal faces and kappa_k*aEff_k*magSf of the boundary faces
+__global__ void fillingFaceKernel
+(
+    const int nAll,
+    const int nf,
+    const int* __restrict__ own,
+    const int* __restrict__ nei,
+    const double* __restrict__ magSf,
+    const double* __restrict__ dcI,
+    const double* __restrict__ alphaPhi1,
+    const double* __restrict__ alphaPhi2,
+    const double rho1,
+    const double Cp1,
+    const double rho2,
+    const double Cp2,
+    const double kappa1,
+    const double kappa2,
+    PhasePtr aEff,
+    PhasePtr aEffb,
+    PhasePtr F,
+    PhasePtr lapUpper,
+    PhasePtr gammaB
+)
+{
+    GRID_STRIDE(f, nAll)
+    {
+        F.p[0][f] = alphaPhi1[f]*rho1*Cp1;
+        F.p[1][f] = alphaPhi2[f]*rho2*Cp2;
+
+        const double kappa[2] = {kappa1, kappa2};
+
+        for (int k = 0; k < 2; k++)
+        {
+            if (f < nf)
+            {
+                const double kf =
+                    kappa[k]*foamMin(aEff.p[k][own[f]], aEff.p[k][nei[f]]);
+                lapUpper.p[k][f] = dcI[f]*(kf*magSf[f]);
+            }
+            else
+            {
+                const int b = f - nf;
+                gammaB.p[k][b] = (kappa[k]*aEffb.p[k][b])*magSf[f];
+            }
+        }
+    }
+}
+
+
+//- Cell coefficients depending on the face coefficients: the laplacian
+//  negSumDiag and contErr_k = fvc::ddt(C_k) + fvc::div(F_k)
+__global__ void fillingDiagKernel
+(
+    const int n,
+    const int* __restrict__ cellFacePtr,
+    const int* __restrict__ cellFace,
+    const int nf,
+    const double* __restrict__ V,
+    const double rDeltaT,
+    PhasePtr lapUpper,
+    PhasePtr F,
+    PhasePtr C,
+    PhasePtr C0,
+    PhasePtr lapDiag,
+    PhasePtr contErr
+)
+{
+    GRID_STRIDE(c, n)
+    {
+        for (int k = 0; k < 2; k++)
+        {
+            double d = 0, s = 0;
+
+            for (int j = cellFacePtr[c]; j < cellFacePtr[c + 1]; j++)
+            {
+                const int code = cellFace[j];
+                const int f = faceOf(code);
+
+                if (f < nf)
+                {
+                    d -= lapUpper.p[k][f];
+                }
+
+                if (code >= 0)
+                {
+                    s += F.p[k][f];
+                }
+                else
+                {
+                    s -= F.p[k][f];
+                }
+            }
+
+            lapDiag.p[k][c] = d;
+            contErr.p[k][c] =
+                rDeltaT*(C.p[k][c] - C0.p[k][c]) + s/V[c];
+        }
+    }
+}
+
+
+//- Off-diagonal coefficients of a phase temperature equation in filling
+//  mode: upwind div(F, T) minus the laplacian
+__global__ void fillingOffDiagKernel
+(
+    const int nf,
+    const double* __restrict__ F,
+    const double* __restrict__ lapUpper,
+    double* __restrict__ upper,
+    double* __restrict__ lower
+)
+{
+    GRID_STRIDE(f, nf)
+    {
+        const double l = (-(F[f] >= 0 ? 1.0 : 0.0))*F[f];
+        upper[f] = (l + F[f]) - lapUpper[f];
+        lower[f] = l - lapUpper[f];
     }
 }
 
@@ -1176,6 +1512,24 @@ struct SolidificationSystem::Impl
 
     LduSystem eqn[2], eEqn;
 
+    // Filling mode
+    bool filling = false;
+    bool latentActive = true;
+    bool cInit = false;
+    double fRho[2] = {0, 0}, fCp[2] = {0, 0}, fKappa[2] = {0, 0};
+    double alphaSmall = 0, hInterface = 0;
+    DevArray<double> fMagSf, fDcI, ioVf, ioRef[2], kappaB;
+    DevArray<double> C0[2], aEff[2], aEffb[2], F[2], contErr[2];
+    DevArray<double> mUpper, mLower;
+    DevArray<double> sKd;
+    DevArray<int> sNbrFace;
+    const double* phi = nullptr;
+
+    static PhasePtr pp(DevArray<double>* a)
+    {
+        return PhasePtr{{a[0].get(), a[1].get()}};
+    }
+
 
     int grid(const int size) const
     {
@@ -1205,7 +1559,8 @@ struct SolidificationSystem::Impl
         fluidEvaluateKernel<<<grid(fm.nb), blockSize>>>
         (
             fm.nb, fType[k].get(), fm.bCells.get(), fm.dcB.get(),
-            fVf.get(), refValue1.get(), T[k].get(), Tb[k].get()
+            fVf.get(), refValue1.get(), ioVf.get(), ioRef[k].get(),
+            T[k].get(), Tb[k].get()
         );
         GPU_CHECK_LAUNCH();
     }
@@ -1489,6 +1844,180 @@ void SolidificationSystem::solidFractions
 }
 
 
+FluidTemperatures SolidificationSystem::fluidTemperatures() const
+{
+    const Impl& d = *impl_;
+    return FluidTemperatures
+    {
+        d.T[0].get(), d.Tb[0].get(), d.T[1].get(), d.Tb[1].get()
+    };
+}
+
+
+void SolidificationSystem::enableFilling(const FillingEnergySetup& s)
+{
+    Impl& d = *impl_;
+    const int n = d.fm.n, nf = d.fm.nf, nb = d.fm.nb;
+    const int nbs = d.sm.nb;
+
+    d.filling = true;
+    d.cInit = false;
+
+    for (int k = 0; k < 2; k++)
+    {
+        d.fRho[k] = s.rho[k];
+        d.fCp[k] = s.Cp[k];
+        d.fKappa[k] = s.kappa[k];
+
+        d.C0[k].resize(n);
+        d.aEff[k].resize(n);
+        d.aEffb[k].resize(nb);
+        d.F[k].resize(nf + nb);
+        d.contErr[k].resize(n);
+
+        std::vector<int> t(nb);
+        d.fType[k].download(t.data(), nb);
+        bool io = false;
+        for (int b = 0; b < nb; b++) io = io || t[b] == bcInletOutlet;
+
+        if (io && !s.inletValue[k])
+        {
+            throw std::runtime_error
+            (
+                "enableFilling: inletOutlet faces require inletValue"
+            );
+        }
+        if (s.inletValue[k])
+        {
+            d.ioRef[k].upload(s.inletValue[k], nb);
+        }
+        else
+        {
+            d.ioRef[k].upload(std::vector<double>(nb, 0.0));
+        }
+    }
+
+    d.alphaSmall = s.alphaSmall;
+    d.hInterface = s.hInterface;
+
+    d.fMagSf.upload(s.magSf, nf + nb);
+    d.fDcI.upload(s.nonOrthDeltaCoeffs, nf);
+    d.ioVf.upload(std::vector<double>(nb, 0.0));
+    d.kappaB.resize(nb);
+    d.mUpper.resize(nf);
+    d.mLower.resize(nf);
+
+    d.sKd.upload(s.solidKappaDelta, nbs);
+    d.sNbrFace.upload(s.solidNbrFace, nbs);
+
+    // Coupled solid faces mapped to fluid faces in range
+    {
+        std::vector<int> ts(nbs), nf2(nbs);
+        d.sType.download(ts.data(), nbs);
+        d.sNbrFace.download(nf2.data(), nbs);
+        for (int b = 0; b < nbs; b++)
+        {
+            if (ts[b] == bcCoupled && (nf2[b] < 0 || nf2[b] >= nb))
+            {
+                throw std::runtime_error
+                (
+                    "enableFilling: solid coupling face out of range"
+                );
+            }
+        }
+    }
+}
+
+
+void SolidificationSystem::setLatentHeat(const bool active)
+{
+    impl_->latentActive = active;
+}
+
+
+void SolidificationSystem::updateFlow(const FlowFields& flow)
+{
+    Impl& d = *impl_;
+    const int n = d.fm.n, nf = d.fm.nf, nb = d.fm.nb;
+
+    if (!d.filling)
+    {
+        throw std::runtime_error("updateFlow: the filling mode is not enabled");
+    }
+
+    d.phi = flow.phi;
+
+    fillingCellKernel<<<d.grid(n), blockSize>>>
+    (
+        n, flow.alpha1, flow.gradAlpha[0], flow.gradAlpha[1],
+        flow.gradAlpha[2], d.fm.V.get(), d.fRho[0], d.fCp[0], d.fRho[1],
+        d.fCp[1], d.alphaSmall, d.hInterface, Impl::pp(d.C),
+        Impl::pp(d.aEff), d.Kint.get(), d.KintV.get(), d.fixMask.get(),
+        d.w.get()
+    );
+
+    if (nb)
+    {
+        fillingBoundaryKernel<<<d.grid(nb), blockSize>>>
+        (
+            nb, nf, flow.alpha1b, flow.phi, d.fType[0].get(),
+            d.fm.dcB.get(), d.fKdN.get(), d.fKappa[0], d.fKappa[1],
+            d.alphaSmall, Impl::pp(d.aEffb), d.kappaB.get(), d.fVf.get(),
+            d.ioVf.get()
+        );
+    }
+
+    if (d.sm.nb)
+    {
+        solidCouplingKernel<<<d.grid(d.sm.nb), blockSize>>>
+        (
+            d.sm.nb, d.sType.get(), d.sNbrFace.get(), d.sKd.get(),
+            d.kappaB.get(), d.fm.dcB.get(), d.sKdN.get(), d.sVf.get()
+        );
+    }
+
+    fillingFaceKernel<<<d.grid(nf + nb), blockSize>>>
+    (
+        nf + nb, nf, d.fm.own.get(), d.fm.nei.get(), d.fMagSf.get(),
+        d.fDcI.get(), flow.alphaPhi1, flow.alphaPhi2, d.fRho[0], d.fCp[0],
+        d.fRho[1], d.fCp[1], d.fKappa[0], d.fKappa[1], Impl::pp(d.aEff),
+        Impl::pp(d.aEffb), Impl::pp(d.F), Impl::pp(d.lapUpper),
+        Impl::pp(d.gammaB)
+    );
+    GPU_CHECK_LAUNCH();
+
+    // The first time step: the old-time C is the current C
+    if (!d.cInit)
+    {
+        d.C0[0].copy(d.C[0]);
+        d.C0[1].copy(d.C[1]);
+        d.cInit = true;
+    }
+
+    fillingDiagKernel<<<d.grid(n), blockSize>>>
+    (
+        n, d.fm.cellFacePtr.get(), d.fm.cellFace.get(), nf, d.fm.V.get(),
+        1.0/d.deltaT, Impl::pp(d.lapUpper), Impl::pp(d.F), Impl::pp(d.C),
+        Impl::pp(d.C0), Impl::pp(d.lapDiag), Impl::pp(d.contErr)
+    );
+    GPU_CHECK_LAUNCH();
+}
+
+
+void SolidificationSystem::getCoupling
+(
+    double* fluidValueFraction,
+    double* solidValueFraction,
+    double* solidKappaDeltaNbr
+) const
+{
+    const Impl& d = *impl_;
+    d.fVf.download(fluidValueFraction, d.fm.nb);
+    d.sVf.download(solidValueFraction, d.sm.nb);
+    d.sKdN.download(solidKappaDeltaNbr, d.sm.nb);
+}
+
+
 void SolidificationSystem::beginTimeStep(const double deltaT)
 {
     Impl& d = *impl_;
@@ -1498,6 +2027,17 @@ void SolidificationSystem::beginTimeStep(const double deltaT)
     d.T0[0].copy(d.T[0]);
     d.T0[1].copy(d.T[1]);
     d.e0.copy(d.e);
+
+    // Old-time phase heat capacities: C of the previous time step (the
+    // first time step stores C after updateFlow, as a lazily created old
+    // time field)
+    if (d.filling && d.cInit)
+    {
+        d.C0[0].copy(d.C[0]);
+        d.C0[1].copy(d.C[1]);
+    }
+
+    if (!d.latentActive) return;
 
     latentNewTimeKernel<<<d.grid(d.fm.n), blockSize>>>
     (
@@ -1521,7 +2061,7 @@ Result SolidificationSystem::solveFluidPhase
 {
     Impl& d = *impl_;
     const int n = d.fm.n, nf = d.fm.nf, nb = d.fm.nb;
-    const bool latent = k == 0;
+    const bool latent = k == 0 && d.latentActive;
 
     if (k == 0)
     {
@@ -1533,9 +2073,20 @@ Result SolidificationSystem::solveFluidPhase
     {
         fluidBoundaryKernel<<<d.grid(nb), blockSize>>>
         (
-            nb, d.fType[k].get(), d.gammaB[k].get(), d.fm.dcB.get(),
+            nb, nf, d.fType[k].get(), d.gammaB[k].get(), d.fm.dcB.get(),
             d.Tb[k].get(), d.fVf.get(), d.refValue1.get(),
-            d.ic.get(), d.bc.get()
+            d.filling ? d.F[k].get() : nullptr, d.ioVf.get(),
+            d.ioRef[k].get(), d.ic.get(), d.bc.get()
+        );
+        GPU_CHECK_LAUNCH();
+    }
+
+    if (d.filling && nf)
+    {
+        fillingOffDiagKernel<<<d.grid(nf), blockSize>>>
+        (
+            nf, d.F[k].get(), d.lapUpper[k].get(), d.mUpper.get(),
+            d.mLower.get()
         );
         GPU_CHECK_LAUNCH();
     }
@@ -1545,7 +2096,13 @@ Result SolidificationSystem::solveFluidPhase
     fluidAssembleKernel<<<d.grid(n), blockSize>>>
     (
         n, nf, d.fm.cellFacePtr.get(), d.fm.cellFace.get(), d.fm.V.get(),
-        d.C[k].get(), d.T0[k].get(), d.lapDiag[k].get(), d.lapUpper[k].get(),
+        d.C[k].get(), d.filling ? d.C0[k].get() : d.C[k].get(),
+        d.T0[k].get(),
+        d.filling ? d.F[k].get() : nullptr,
+        d.filling ? d.contErr[k].get() : nullptr,
+        d.lapDiag[k].get(), d.lapUpper[k].get(),
+        d.filling ? d.mUpper.get() : nullptr,
+        d.filling ? d.mLower.get() : nullptr,
         d.KintV.get(), d.Kint.get(), d.T[1 - k].get(),
         d.ic.get(), d.bc.get(), d.T[k].get(),
         1.0/d.deltaT, d.fRelax[k],
@@ -1568,11 +2125,25 @@ Result SolidificationSystem::solveFluidPhase
         stats.Qmax = r[4];
         stats.Qmin = r[5];
     }
+    else
+    {
+        stats.maxSolid = stats.maxLiquid = stats.Qmin = stats.Qmax = 0;
+    }
 
-    d.eqn[k].setCoeffs
-    (
-        d.diagTot.get(), d.negUpper[k].get(), d.negUpper[k].get(), true
-    );
+    if (d.filling)
+    {
+        d.eqn[k].setCoeffs
+        (
+            d.diagTot.get(), d.mUpper.get(), d.mLower.get(), true
+        );
+    }
+    else
+    {
+        d.eqn[k].setCoeffs
+        (
+            d.diagTot.get(), d.negUpper[k].get(), d.negUpper[k].get(), true
+        );
+    }
 
     const Result res = d.eqn[k].solve
     (

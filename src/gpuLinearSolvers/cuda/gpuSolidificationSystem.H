@@ -84,7 +84,11 @@ enum class EnergyBc : int
     zeroGradient = 1,
 
     //- coupledTemperature to the other region
-    coupled = 2
+    coupled = 2,
+
+    //- inletOutlet (mixed, valueFraction = 1 - pos0(phi), refValue =
+    //  inletValue); filling mode only
+    inletOutlet = 3
 };
 
 
@@ -227,6 +231,63 @@ struct FluidDiagnostics
 };
 
 
+//- Fluid fields of the filling phase on the GPU (device pointers, e.g.
+//  from VoFSystem::flowFields), faces numbered as the fluid region
+struct FlowFields
+{
+    //- alpha1 of the cells (n) and boundary faces (nb)
+    const double* alpha1;
+    const double* alpha1b;
+
+    //- Phase volumetric fluxes and phi of all faces (nf + nb)
+    const double* alphaPhi1;
+    const double* alphaPhi2;
+    const double* phi;
+
+    //- grad(alpha1) (Gauss linear) of the cells, by component (n)
+    const double* gradAlpha[3];
+};
+
+
+//- Fluid temperatures on the GPU (device pointers)
+struct FluidTemperatures
+{
+    const double* T1;
+    const double* T1b;
+    const double* T2;
+    const double* T2b;
+};
+
+
+//- Set-up of the filling (moving flow) mode, in which the alpha-dependent
+//  coefficients are recomputed on the GPU each time step from FlowFields
+//  and the energy equations include convection and the continuity error
+struct FillingEnergySetup
+{
+    //- Fluid face areas (nf + nb) and internal face nonOrthDeltaCoeffs (nf)
+    const double* magSf;
+    const double* nonOrthDeltaCoeffs;
+
+    //- Phase reference densities, heat capacities and conductivities
+    double rho[2];
+    double Cp[2];
+    double kappa[2];
+
+    //- alphaSmallT and hInterface of the mixture
+    double alphaSmall;
+    double hInterface;
+
+    //- inletValue of the inletOutlet faces of each phase temperature (nb,
+    //  may be null if there are none)
+    const double* inletValue[2];
+
+    //- Solid region coupledTemperature faces (nb of the solid): own
+    //  kappaEff*deltaCoeffs and the fluid boundary face mapped to the face
+    const double* solidKappaDelta;
+    const int* solidNbrFace;
+};
+
+
 /*---------------------------------------------------------------------------*\
                    Class SolidificationSystem Declaration
 \*---------------------------------------------------------------------------*/
@@ -284,6 +345,33 @@ public:
         //- alpha.<phase1>.solid = w*fs(T1), alpha.<phase1>.liquid
         //  = w*(1 - fs(T1)) of the cells
         void solidFractions(double* alphaSolid, double* alphaLiquid) const;
+
+        //- Device pointers of the fluid temperatures
+        FluidTemperatures fluidTemperatures() const;
+
+
+    // Filling mode
+
+        //- Enable the filling mode
+        void enableFilling(const FillingEnergySetup& setup);
+
+        //- Enable or disable the latent heat source (default enabled)
+        void setLatentHeat(const bool active);
+
+        //- Recompute the alpha- and flux-dependent coefficients of the
+        //  fluid energy equations (mixture.correct() of the
+        //  thermophysicalPredictor) and of the coupledTemperature
+        //  boundaries for the time step started by beginTimeStep
+        void updateFlow(const FlowFields& flow);
+
+        //- coupledTemperature data of the fluid and solid faces (nb and
+        //  solid nb arrays): valueFraction and kappaDeltaNbr
+        void getCoupling
+        (
+            double* fluidValueFraction,
+            double* solidValueFraction,
+            double* solidKappaDeltaNbr
+        ) const;
 
 
     // Time step

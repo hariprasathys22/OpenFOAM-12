@@ -80,6 +80,7 @@ wmake $targetType || exit 1
 # Applications using the GPU library
 wmake $targetType applications/gpuIcoFoam
 wmake $targetType applications/gpuSolidificationFoam
+wmake $targetType applications/gpuCastingFoam
 wmake $targetType applications/gpuVoFOperatorTest
 
 #------------------------------------------------------------------------------

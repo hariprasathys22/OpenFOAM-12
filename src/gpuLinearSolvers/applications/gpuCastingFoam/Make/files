@@ -1,0 +1,7 @@
+REGION_SOLVERS = $(FOAM_SOLVERS)/foamMultiRun
+
+gpuCastingFoam.C
+$(REGION_SOLVERS)/regionSolvers/regionSolvers.C
+$(REGION_SOLVERS)/setDeltaT.C
+
+EXE = $(FOAM_APPBIN)/gpuCastingFoam

@@ -245,6 +245,56 @@ public:
         //- Upload the old-time mixture density of the cells
         void setRhoOld(const double* rho0);
 
+        //- Set the density model of phase k (0: alpha1 phase): a rho(T)
+        //  table (Function1 table, linear, clamped; nTable > 0) or
+        //  rho*(1 - beta*(T - TRef))
+        void setDensityModel
+        (
+            const int k,
+            const double rho,
+            const double beta,
+            const double TRef,
+            const int nTable,
+            const double* tableT,
+            const double* tableRho
+        );
+
+        //- incompressibleThermalTwoPhaseVoFMixture::correct() density of the
+        //  cells and boundary faces from the phase temperatures (device
+        //  pointers): alpha1*rho1(T1) + alpha2*rho2(T2), or with the
+        //  reference densities if neither phase depends on T
+        void mixtureDensity
+        (
+            const double* T1,
+            const double* T1b,
+            const double* T2,
+            const double* T2b
+        );
+
+        //- Device pointers of alpha1, the phase fluxes, phi and grad(alpha1)
+        //  for the energy equations: alpha1, alpha1b, alphaPhi1, alphaPhi2,
+        //  phi, gradAlpha x, y, z
+        void flowFields(const double* ptrs[8]) const;
+
+        //- Store the current rho as the old-time rho (the lazily created
+        //  rho.oldTime() of the first time step)
+        void storeRhoOld();
+
+        //- Set phi, alphaPhi1, alphaPhi2 and rhoPhi to zero (frozen flow)
+        void zeroFluxes();
+
+        //- Courant numbers of fluidSolver::correctCoNum and
+        //  twoPhaseVoFSolver::correctCoNum without the factor 0.5*deltaT:
+        //  max and mean (sum/sum) of surfaceSum(mag(phi))/V and of the same
+        //  times nearInterface. The means are for reporting only.
+        void courantNumbers
+        (
+            double& CoMax,
+            double& CoMean,
+            double& alphaCoMax,
+            double& alphaCoMean
+        ) const;
+
 
     // Momentum
 
@@ -341,6 +391,9 @@ public:
 
         //- rhoPhi of all faces
         void getRhoPhi(double* rhoPhi) const;
+
+        //- Mixture density of the cells and boundary faces
+        void getRho(double* rho, double* rhob) const;
 
         //- grad(U) of the cells (9 components per cell, OpenFOAM order)
         void getGradU(double* gradU) const;

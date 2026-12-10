@@ -513,6 +513,17 @@ mean temperatures, solidification time), not pointwise.
    coefficients in the SpMV) so cases like `pipeCyclic` don't fall back.
 5. **Multi-GPU / MPI**: processor-boundary halo exchange in the SpMV and in
    the face loops of the VoF, momentum, pressure and energy kernels, for
-   both casting phases (next).
+   both casting phases.
+   - Stage 1 *done*: `GPUPCG`/`GPUPBiCGStab` in parallel (ghost columns +
+     host-staged `Pstream` exchange, global sums; block-Jacobi AMG).
+     pitzDaily on 2/4 ranks sharing the RTX 5060: Ux solves identical to
+     serial, fields equal to serial at tight tolerances, production results
+     as close to the CPU reference as serial GPU. Much slower on one GPU
+     (8 s serial, 39 s on 2 ranks, 89 s on 4: ranks take turns on the card
+     and each iteration has several GPU-host-MPI round trips).
+   - Next: stage 2, the VoF/momentum/pressure kernels with processor
+     patches; stage 3, energy and the metal-mould coupling across ranks;
+     stage 4, gpuCastingFoam in parallel. Speed-up needs 2+ GPUs; then
+     CUDA-aware MPI and fewer reductions per iteration.
 6. **Regression tests**: *done*, `src/gpuLinearSolvers/test/gpuRegression`
    and `test/gpuIcoFoamTest`. Run them before/after every change.

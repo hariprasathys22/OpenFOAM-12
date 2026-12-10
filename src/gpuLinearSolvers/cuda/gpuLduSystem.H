@@ -40,6 +40,14 @@ Description
     AMG-preconditioned Krylov method in full, mixed (single precision matrix)
     or single precision.
 
+    Distributed (MPI) systems: the caller provides a Communicator for the
+    global sums and the exchange of the processor interface values, and the
+    interface face cells and coefficients. The interface coefficients enter
+    the Krylov matrix as ghost columns holding the neighbour values (OpenFOAM
+    updateMatrixInterfaces: result -= coeffs*psiNeighbour); the Chebyshev and
+    AMG preconditioners act on the local matrix of each process (block
+    Jacobi). All processes must call solve collectively.
+
     All errors are reported by throwing std::runtime_error.
 
 SourceFiles
@@ -158,6 +166,28 @@ struct Result
 
 
 /*---------------------------------------------------------------------------*\
+                       Class Communicator Declaration
+\*---------------------------------------------------------------------------*/
+
+//- Interprocess communication of a distributed LduSystem, implemented by the
+//  caller (e.g. with OpenFOAM's Pstream)
+class Communicator
+{
+public:
+
+    virtual ~Communicator()
+    {}
+
+    //- Sum the n values over all processes, in place
+    virtual void sum(double* values, const int n) const = 0;
+
+    //- Send the values of the interface face cells (in the order given to
+    //  setInterfaces) and receive the neighbour values of the same faces
+    virtual void exchange(const double* send, double* receive) const = 0;
+};
+
+
+/*---------------------------------------------------------------------------*\
                          Class LduSystem Declaration
 \*---------------------------------------------------------------------------*/
 
@@ -188,6 +218,17 @@ public:
         const int* upperAddr
     );
 
+    //- Set the processor interfaces after setAddressing: the cells of the
+    //  nInterfaceFaces interface faces and the communicator, or none
+    //  (nInterfaceFaces 0 and comm null) for a serial system. The pattern is
+    //  rebuilt only if the face cells change.
+    void setInterfaces
+    (
+        const int nInterfaceFaces,
+        const int* faceCells,
+        const Communicator* comm
+    );
+
     //- Upload the matrix coefficients. lower may be null if symmetric.
     //  If onDevice the arrays are device pointers, otherwise host arrays.
     void setCoeffs
@@ -197,6 +238,10 @@ public:
         const double* lower,
         const bool onDevice = false
     );
+
+    //- Upload the interface coefficients (OpenFOAM interfaceBouCoeffs) of
+    //  the interface faces, after setCoeffs
+    void setInterfaceCoeffs(const double* coeffs, const bool onDevice = false);
 
     //- Solve A x = b. x holds the initial guess on entry.
     //  If onDevice x and b are device pointers, otherwise host arrays.
@@ -213,6 +258,10 @@ public:
 
 //- Description of the active CUDA device
 std::string deviceDescription();
+
+//- Select the CUDA device index modulo the number of devices (e.g. the
+//  local MPI rank); returns the device used
+int setDevice(const int index);
 
 
 } // End namespace gpuLinearSolvers

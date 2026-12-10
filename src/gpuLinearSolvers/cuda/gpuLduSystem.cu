@@ -407,6 +407,73 @@ __global__ void invDiagKernel
 }
 
 
+// * * * * * * * * * * * * * * * Interface kernels * * * * * * * * * * * * * //
+
+//- send_j = x(cell_j) of the interface faces
+template<class T>
+__global__ void gatherGhostKernel
+(
+    const int nGhost,
+    const int* __restrict__ cells,
+    const T* __restrict__ x,
+    double* __restrict__ send
+)
+{
+    GRID_STRIDE(j, nGhost)
+    {
+        send[j] = static_cast<double>(x[cells[j]]);
+    }
+}
+
+
+//- xGhost_j = recv_j: the neighbour values in the ghost entries n + j
+template<class T>
+__global__ void scatterGhostKernel
+(
+    const int nGhost,
+    const double* __restrict__ recv,
+    T* __restrict__ xGhost
+)
+{
+    GRID_STRIDE(j, nGhost)
+    {
+        xGhost[j] = static_cast<T>(recv[j]);
+    }
+}
+
+
+//- Copy the local CSR values into the CSR with ghost columns
+__global__ void localToFullKernel
+(
+    const int nnz,
+    const int* __restrict__ pos,
+    const double* __restrict__ vals,
+    double* __restrict__ valsF
+)
+{
+    GRID_STRIDE(k, nnz)
+    {
+        valsF[pos[k]] = vals[k];
+    }
+}
+
+
+//- Ghost column coefficients: -interfaceBouCoeffs
+__global__ void ghostCoeffsKernel
+(
+    const int nGhost,
+    const int* __restrict__ pos,
+    const double* __restrict__ coeffs,
+    double* __restrict__ valsF
+)
+{
+    GRID_STRIDE(j, nGhost)
+    {
+        valsF[pos[j]] = -coeffs[j];
+    }
+}
+
+
 // * * * * * * * * * * * * * Double precision kernels  * * * * * * * * * * * //
 
 __global__ void sumKernel
@@ -427,10 +494,11 @@ __global__ void sumKernel
 
 //- r = b - A x, plus the OpenFOAM normalisation factor
 //      sum(|A x - A xRef| + |b - A xRef|),  xRef = average(x)
-//  and the L1 norm of r
+//  and the L1 norm of r. nTotal: the number of cells of all processes.
 __global__ void initialResidualKernel
 (
     const int n,
+    const double nTotal,
     const int* __restrict__ rowPtr,
     const int* __restrict__ col,
     const double* __restrict__ vals,
@@ -440,7 +508,7 @@ __global__ void initialResidualKernel
     Scalars* s
 )
 {
-    const double xRef = s->sumX/n;
+    const double xRef = s->sumX/nTotal;
 
     double normFactor = 0;
     double l1 = 0;
@@ -1507,6 +1575,194 @@ struct LduSystem::Impl
     Workspace<float> work32;
     Workspace<double> work64;
 
+    // Processor interfaces: ghost columns n + j of the Krylov matrix hold the
+    // neighbour values of interface face j
+    int nGhost = 0;
+    const Communicator* comm = nullptr;
+    double nTotal = 0;
+    std::vector<int> hostRowPtr, hostCol, hostFaceCells;
+    DeviceArray<int> ghostCells, rowPtrF, colF, localPosF, ghostPosF;
+    DeviceArray<double> ghostCoeffs, vals64F, diagCorrF, ghostSend, ghostRecv;
+    DeviceArray<float> vals32F, invD32F;
+    bool fullValid = false;
+    bool full32Valid = false;
+    std::vector<double> hostSend, hostRecv;
+
+
+    //- Number of cells of all processes
+    double nAll() const
+    {
+        return comm ? nTotal : static_cast<double>(nCells);
+    }
+
+    //- CSR pattern with the ghost columns appended to each row
+    void buildFull()
+    {
+        const int n = nCells;
+        std::vector<int> count(n, 0);
+        for (const int c : hostFaceCells)
+        {
+            if (c < 0 || c >= n)
+            {
+                throw std::runtime_error("Interface face cell out of range");
+            }
+            count[c]++;
+        }
+
+        std::vector<int> ptr(n + 1, 0);
+        for (int i = 0; i < n; i++)
+        {
+            ptr[i + 1] =
+                ptr[i] + (hostRowPtr[i + 1] - hostRowPtr[i]) + count[i];
+        }
+
+        std::vector<int> colH(ptr[n]), localPos(nnz), ghostPos(nGhost);
+        std::vector<int> fill(n);
+        for (int i = 0; i < n; i++)
+        {
+            int k = ptr[i];
+            for (int kl = hostRowPtr[i]; kl < hostRowPtr[i + 1]; kl++)
+            {
+                colH[k] = hostCol[kl];
+                localPos[kl] = k++;
+            }
+            fill[i] = k;
+        }
+        for (int j = 0; j < nGhost; j++)
+        {
+            const int k = fill[hostFaceCells[j]]++;
+            colH[k] = n + j;
+            ghostPos[j] = k;
+        }
+
+        rowPtrF.upload(ptr.data(), n + 1);
+        colF.upload(colH.data(), colH.size());
+        localPosF.upload(localPos.data(), nnz);
+        ghostPosF.upload(ghostPos.data(), nGhost);
+        ghostCells.upload(hostFaceCells.data(), nGhost);
+
+        vals64F.resize(colH.size());
+        vals32F.clear();
+        diagCorrF.resize(n);
+        invD32F.resize(n);
+        ghostCoeffs.resize(nGhost);
+        ghostSend.resize(nGhost);
+        ghostRecv.resize(nGhost);
+        hostSend.resize(nGhost);
+        hostRecv.resize(nGhost);
+
+        fullValid = false;
+        full32Valid = false;
+    }
+
+    // Krylov matrix: the local matrix or the matrix with ghost columns
+
+    const int* rowPtrK() const
+    {
+        return nGhost ? rowPtrF.get() : rowPtr.get();
+    }
+
+    const int* colK() const
+    {
+        return nGhost ? colF.get() : col.get();
+    }
+
+    const double* vals64K() const
+    {
+        return nGhost ? vals64F.get() : vals64.get();
+    }
+
+    const double* valsK(double*)
+    {
+        return vals64K();
+    }
+
+    const float* valsK(float*)
+    {
+        ensureCoeffs32();
+        if (!nGhost) return vals32.get();
+        ensureFull32();
+        return vals32F.get();
+    }
+
+    template<class TA, class TV>
+    const TV* diagCorrectionK()
+    {
+        if (!nGhost) return diagCorrection<TA, TV>();
+
+        if (std::is_same<TA, float>::value && std::is_same<TV, double>::value)
+        {
+            ensureFull32();
+            return reinterpret_cast<const TV*>(diagCorrF.get());
+        }
+
+        return nullptr;
+    }
+
+    void ensureFull32()
+    {
+        if (full32Valid) return;
+
+        vals32F.resize(vals64F.size());
+
+        toSingleKernel<<<grid(nCells), blockSize>>>
+        (
+            nCells, rowPtrF.get(), colF.get(), vals64F.get(),
+            vals32F.get(), invD32F.get(), diagCorrF.get()
+        );
+        GPU_CHECK_LAUNCH();
+
+        full32Valid = true;
+    }
+
+    //- Fill the ghost entries of x with the neighbour values
+    template<class T>
+    void exchange(T* x)
+    {
+        if (!comm) return;
+
+        if (nGhost)
+        {
+            gatherGhostKernel<T><<<grid(nGhost), blockSize>>>
+            (
+                nGhost, ghostCells.get(), x, ghostSend.get()
+            );
+            GPU_CHECK_LAUNCH();
+            ghostSend.download(hostSend.data(), nGhost);
+        }
+
+        comm->exchange(hostSend.data(), hostRecv.data());
+
+        if (nGhost)
+        {
+            ghostRecv.upload(hostRecv.data(), nGhost);
+            scatterGhostKernel<T><<<grid(nGhost), blockSize>>>
+            (
+                nGhost, ghostRecv.get(), x + nCells
+            );
+            GPU_CHECK_LAUNCH();
+        }
+    }
+
+    //- Sum the given solver scalars over all processes
+    void reduce(std::initializer_list<double Scalars::*> fields)
+    {
+        if (!comm) return;
+
+        Scalars h = readScalars();
+
+        double v[16];
+        int k = 0;
+        for (const auto f : fields) v[k++] = h.*f;
+
+        comm->sum(v, k);
+
+        k = 0;
+        for (const auto f : fields) h.*f = v[k++];
+
+        scalars.upload(&h, 1);
+    }
+
 
     Impl()
     {
@@ -1607,6 +1863,16 @@ struct LduSystem::Impl
         diagPos.upload(diagPosH.data(), n);
         upperPos.upload(upperPosH.data(), nf);
         lowerPos.upload(lowerPosH.data(), nf);
+
+        hostRowPtr = rowPtrH;
+        hostCol = colH;
+
+        // Interfaces are set again after a change of the addressing
+        nGhost = 0;
+        comm = nullptr;
+        hostFaceCells.clear();
+        fullValid = false;
+        full32Valid = false;
 
         nCells = n;
         nFaces = nf;
@@ -2150,11 +2416,14 @@ struct LduSystem::Impl
         const int g = grid(n);
 
         Workspace<TV>& w = work(static_cast<TV*>(nullptr));
-        w.resize(n, method, preconditioner == Preconditioner::Chebyshev);
+        w.resize
+        (
+            n + nGhost, method, preconditioner == Preconditioner::Chebyshev
+        );
 
-        const TA* A = vals(static_cast<TA*>(nullptr));
+        const TA* A = valsK(static_cast<TA*>(nullptr));
         const TA* iD = invD(static_cast<TA*>(nullptr));
-        const TV* dC = diagCorrection<TA, TV>();
+        const TV* dC = diagCorrectionK<TA, TV>();
 
         Scalars* sp = s();
 
@@ -2195,6 +2464,8 @@ struct LduSystem::Impl
                     n, iD, w.rr.get(), w.z.get(), w.p.get(), sp
                 );
             }
+
+            reduce({&Scalars::rzNew});
         }
         else
         {
@@ -2205,6 +2476,8 @@ struct LduSystem::Impl
             (
                 n, w.rHat.get(), w.rr.get(), &sp->rhoNew
             );
+
+            reduce({&Scalars::rhoNew});
         }
         GPU_CHECK_LAUNCH();
 
@@ -2216,11 +2489,15 @@ struct LduSystem::Impl
             {
                 pcgScalarKernel<<<1, 1>>>(sp);
 
+                exchange(w.p.get());
+
                 spmvDotKernel<TA, TV><<<g, blockSize>>>
                 (
-                    n, rowPtr.get(), col.get(), A, dC,
+                    n, rowPtrK(), colK(), A, dC,
                     w.p.get(), w.v.get(), w.p.get(), &sp->pq
                 );
+
+                reduce({&Scalars::pq});
 
                 const bool jacobi = preconditioner == Preconditioner::Jacobi;
 
@@ -2236,6 +2513,8 @@ struct LduSystem::Impl
                     precondition<TA, TV>(w.rr.get(), w, &sp->rzNew);
                 }
 
+                reduce({&Scalars::rzNew, &Scalars::l1});
+
                 pcgDirectionKernel<TV><<<g, blockSize>>>
                 (
                     n, w.z.get(), w.p.get(), sp
@@ -2250,11 +2529,15 @@ struct LduSystem::Impl
                     n, iD, w.rr.get(), w.v.get(), w.p.get(), w.y.get(), sp
                 );
 
+                exchange(w.y.get());
+
                 spmvDotKernel<TA, TV><<<g, blockSize>>>
                 (
-                    n, rowPtr.get(), col.get(), A, dC,
+                    n, rowPtrK(), colK(), A, dC,
                     w.y.get(), w.v.get(), w.rHat.get(), &sp->rv
                 );
+
+                reduce({&Scalars::rv});
 
                 bicgHalfStepKernel<TA, TV><<<g, blockSize>>>
                 (
@@ -2262,17 +2545,23 @@ struct LduSystem::Impl
                     w.e.get(), w.rr.get(), w.z.get(), sp
                 );
 
+                exchange(w.z.get());
+
                 spmvDot2Kernel<TA, TV><<<g, blockSize>>>
                 (
-                    n, rowPtr.get(), col.get(), A, dC,
+                    n, rowPtrK(), colK(), A, dC,
                     w.z.get(), w.t.get(), w.rr.get(), &sp->ts, &sp->tt
                 );
+
+                reduce({&Scalars::ts, &Scalars::tt});
 
                 bicgFullStepKernel<TV><<<g, blockSize>>>
                 (
                     n, w.rHat.get(), w.z.get(), w.t.get(),
                     w.e.get(), w.rr.get(), sp
                 );
+
+                reduce({&Scalars::rhoNew, &Scalars::l1});
             }
             GPU_CHECK_LAUNCH();
 
@@ -2313,13 +2602,18 @@ struct LduSystem::Impl
 
     double residualL1()
     {
+        exchange(x.get());
+
         scalars.zero();
         residualKernel<<<grid(nCells), blockSize>>>
         (
-            nCells, rowPtr.get(), col.get(), vals64.get(),
+            nCells, rowPtrK(), colK(), vals64K(),
             x.get(), b.get(), r.get(), &s()->l1
         );
         GPU_CHECK_LAUNCH();
+
+        reduce({&Scalars::l1});
+
         return readScalars().l1;
     }
 };
@@ -2380,6 +2674,76 @@ void LduSystem::setAddressing
 }
 
 
+void LduSystem::setInterfaces
+(
+    const int nInterfaceFaces,
+    const int* faceCells,
+    const Communicator* comm
+)
+{
+    Impl& d = *impl_;
+
+    if (nInterfaceFaces < 0 || (nInterfaceFaces && !comm))
+    {
+        throw std::runtime_error
+        (
+            "setInterfaces: interface faces require a communicator"
+        );
+    }
+
+    d.comm = comm;
+
+    if (comm)
+    {
+        double n = d.nCells;
+        comm->sum(&n, 1);
+        d.nTotal = n;
+    }
+
+    const bool unchanged =
+        nInterfaceFaces == d.nGhost
+     && (
+            nInterfaceFaces == 0
+         || std::memcmp
+            (
+                faceCells, d.hostFaceCells.data(), nInterfaceFaces*sizeof(int)
+            ) == 0
+        );
+
+    if (unchanged) return;
+
+    d.nGhost = nInterfaceFaces;
+    d.hostFaceCells.assign(faceCells, faceCells + nInterfaceFaces);
+
+    if (d.nGhost) d.buildFull();
+
+    d.x.resize(d.nCells + d.nGhost);
+}
+
+
+void LduSystem::setInterfaceCoeffs(const double* coeffs, const bool onDevice)
+{
+    Impl& d = *impl_;
+
+    if (!d.nGhost) return;
+
+    d.ghostCoeffs.copyFrom(coeffs, d.nGhost, onDevice);
+
+    localToFullKernel<<<d.grid(d.nnz), blockSize>>>
+    (
+        d.nnz, d.localPosF.get(), d.vals64.get(), d.vals64F.get()
+    );
+    ghostCoeffsKernel<<<d.grid(d.nGhost), blockSize>>>
+    (
+        d.nGhost, d.ghostPosF.get(), d.ghostCoeffs.get(), d.vals64F.get()
+    );
+    GPU_CHECK_LAUNCH();
+
+    d.fullValid = true;
+    d.full32Valid = false;
+}
+
+
 void LduSystem::setCoeffs
 (
     const double* diag,
@@ -2424,6 +2788,8 @@ void LduSystem::setCoeffs
     d.coeffs32Valid = false;
     d.lambdaMax = -1;
     d.amgValuesValid = false;
+    d.fullValid = false;
+    d.full32Valid = false;
 }
 
 
@@ -2489,7 +2855,24 @@ Result LduSystem::solve
         }
     }
 
-    d.x.copyFrom(xIn, n, onDevice);
+    if (d.nGhost && !d.fullValid)
+    {
+        throw std::runtime_error
+        (
+            "solve: setInterfaceCoeffs must follow setCoeffs for a system"
+            " with interfaces"
+        );
+    }
+
+    d.x.resize(n + d.nGhost);
+    GPU_CHECK
+    (
+        cudaMemcpy
+        (
+            d.x.get(), xIn, n*sizeof(double),
+            onDevice ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice
+        )
+    );
     d.b.copyFrom(bIn, n, onDevice);
 
     d.preconditioner = c.preconditioner;
@@ -2536,13 +2919,20 @@ Result LduSystem::solve
     d.scalars.zero();
 
     sumKernel<<<d.grid(n), blockSize>>>(n, d.x.get(), &d.s()->sumX);
+    GPU_CHECK_LAUNCH();
+
+    d.reduce({&Scalars::sumX});
+
+    d.exchange(d.x.get());
 
     initialResidualKernel<<<d.grid(n), blockSize>>>
     (
-        n, d.rowPtr.get(), d.col.get(), d.vals64.get(),
+        n, d.nAll(), d.rowPtrK(), d.colK(), d.vals64K(),
         d.x.get(), d.b.get(), d.r.get(), d.s()
     );
     GPU_CHECK_LAUNCH();
+
+    d.reduce({&Scalars::normFactor, &Scalars::l1});
 
     const Scalars h = d.readScalars();
 
@@ -2581,7 +2971,7 @@ Result LduSystem::solve
         {
             // Scale so that the correction equation is O(1) to avoid
             // single precision under/overflow
-            const double scale = l1/n;
+            const double scale = l1/d.nAll();
             const double invScale = 1/scale;
 
             const double targetL1 =
@@ -2687,6 +3077,23 @@ std::string deviceDescription()
       + " (device " + std::to_string(device)
       + ", sm_" + std::to_string(prop.major) + std::to_string(prop.minor)
       + ", " + std::to_string(prop.totalGlobalMem >> 20) + " MiB)";
+}
+
+
+int setDevice(const int index)
+{
+    int count = 0;
+    GPU_CHECK(cudaGetDeviceCount(&count));
+
+    if (count < 1)
+    {
+        throw std::runtime_error("No CUDA device");
+    }
+
+    const int device = (index % count + count) % count;
+    GPU_CHECK(cudaSetDevice(device));
+
+    return device;
 }
 
 } // End namespace gpuLinearSolvers

@@ -257,9 +257,17 @@ differences of U, p and phi:
 
 ** Limitations
 
-- Parallel (MPI) runs and matrices with coupled interfaces (cyclic, AMI,
-  processor, ...) fall back to the CPU =PCG=/=PBiCGStab= solvers (DIC/DILU
+- Parallel (MPI) runs: =GPUPCG=/=GPUPBiCGStab= solve on the GPU with
+  processor interfaces (one GPU per rank by rank number; several ranks may
+  share a GPU). The interface coefficients are ghost columns of the Krylov
+  matrix filled by a host-staged exchange before each matrix-vector
+  product, and the dot products and norms are summed with =Pstream=; the
+  AMG and Chebyshev preconditioners act on each rank's matrix (block
+  Jacobi), so the AMG iteration count grows with the number of ranks
+  (pitzDaily: 27, 42, 65 on 1, 2, 4 ranks). Other coupled interfaces
+  (cyclic, AMI, ...) fall back to the CPU =PCG=/=PBiCGStab= solvers (DIC/DILU
   preconditioning unless =preconditioner= is specified), with a warning.
+  gpuIcoFoam, gpuSolidificationFoam and gpuCastingFoam are serial.
 - Jacobi and Chebyshev preconditioning need many more iterations than DIC or
   GAMG for pressure; with them the GPU is faster only for large meshes (order
   10^5 cells or more). =GPUPBiCGStab= supports only Jacobi.

@@ -25,6 +25,7 @@ License
 
 #include "gpuLduSolver.H"
 #include "gpuSolverControls.H"
+#include "processorLduInterface.H"
 #include "HashSet.H"
 
 #include <map>
@@ -50,6 +51,89 @@ static_assert
 );
 
 
+//- Pstream implementation of the GPU solver communication: global sums
+//  and the exchange of the processor interface values
+class gpuPstreamCommunicator
+:
+    public gpuLinearSolvers::Communicator
+{
+    const lduInterfaceFieldPtrsList& interfaces_;
+
+    //- Interfaces (indices into interfaces_) and the start of their faces
+    const labelList& patches_;
+    const labelList& starts_;
+
+    const label comm_;
+
+public:
+
+    gpuPstreamCommunicator
+    (
+        const lduInterfaceFieldPtrsList& interfaces,
+        const labelList& patches,
+        const labelList& starts,
+        const label comm
+    )
+    :
+        interfaces_(interfaces),
+        patches_(patches),
+        starts_(starts),
+        comm_(comm)
+    {}
+
+    virtual void sum(double* values, const int n) const
+    {
+        for (int i = 0; i < n; i++)
+        {
+            reduce(values[i], sumOp<scalar>(), Pstream::msgType(), comm_);
+        }
+    }
+
+    virtual void exchange(const double* send, double* receive) const
+    {
+        const Pstream::commsTypes commsType =
+            Pstream::commsTypes::nonBlocking;
+
+        forAll(patches_, i)
+        {
+            const processorLduInterface& pi =
+                refCast<const processorLduInterface>
+                (
+                    interfaces_[patches_[i]].interface()
+                );
+
+            pi.send
+            (
+                commsType,
+                UList<scalar>
+                (
+                    const_cast<double*>(send) + starts_[i],
+                    starts_[i + 1] - starts_[i]
+                )
+            );
+        }
+
+        UPstream::waitRequests();
+
+        forAll(patches_, i)
+        {
+            const processorLduInterface& pi =
+                refCast<const processorLduInterface>
+                (
+                    interfaces_[patches_[i]].interface()
+                );
+
+            UList<scalar> r
+            (
+                receive + starts_[i],
+                starts_[i + 1] - starts_[i]
+            );
+            pi.receive(commsType, r);
+        }
+    }
+};
+
+
 //- GPU matrix storage, one per LDU addressing (i.e. per mesh/region).
 //  The addressing contents are checked on every solve so a recycled pointer
 //  cannot result in a stale sparsity pattern.
@@ -64,6 +148,12 @@ static gpuLinearSolvers::LduSystem& gpuSystem(const lduAddressing& addr)
     {
         if (systems.size() == 1)
         {
+            // One device per process, by rank, in parallel runs
+            if (Pstream::parRun())
+            {
+                gpuLinearSolvers::setDevice(Pstream::myProcNo());
+            }
+
             Info<< "GPU linear solvers: using "
                 << gpuLinearSolvers::deviceDescription().c_str() << endl;
         }
@@ -81,20 +171,27 @@ static gpuLinearSolvers::LduSystem& gpuSystem(const lduAddressing& addr)
 
 bool Foam::gpuLduSolver::gpuSupported() const
 {
-    if (Pstream::parRun())
-    {
-        return false;
-    }
+    // Processor interfaces only; the decision is the same on all processes
+    bool supported = true;
 
     forAll(interfaces_, patchi)
     {
-        if (interfaces_.set(patchi))
+        if
+        (
+            interfaces_.set(patchi)
+         && !isA<processorLduInterface>(interfaces_[patchi].interface())
+        )
         {
-            return false;
+            supported = false;
         }
     }
 
-    return true;
+    if (Pstream::parRun())
+    {
+        reduce(supported, andOp<bool>());
+    }
+
+    return supported;
 }
 
 
@@ -120,6 +217,34 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
 
     gpuLinearSolvers::Result result;
 
+    // Processor interfaces: face cells and coefficients
+    labelList patches;
+    labelList starts(1, 0);
+    DynamicList<label> faceCells;
+    DynamicList<scalar> coeffs;
+
+    forAll(interfaces_, patchi)
+    {
+        if (interfaces_.set(patchi))
+        {
+            const labelUList& fc = interfaces_[patchi].interface().faceCells();
+            const scalarField& bc = interfaceBouCoeffs_[patchi];
+
+            patches.append(patchi);
+            faceCells.append(fc);
+            coeffs.append(bc);
+            starts.append(faceCells.size());
+        }
+    }
+
+    const gpuPstreamCommunicator comm
+    (
+        interfaces_,
+        patches,
+        starts,
+        matrix_.mesh().comm()
+    );
+
     try
     {
         gpuLinearSolvers::LduSystem& sys = gpuSystem(addr);
@@ -132,12 +257,21 @@ Foam::solverPerformance Foam::gpuLduSolver::solveGpu
             addr.upperAddr().begin()
         );
 
+        sys.setInterfaces
+        (
+            faceCells.size(),
+            faceCells.begin(),
+            Pstream::parRun() ? &comm : nullptr
+        );
+
         sys.setCoeffs
         (
             matrix_.diag().begin(),
             matrix_.upper().begin(),
             matrix_.hasLower() ? matrix_.lower().begin() : nullptr
         );
+
+        sys.setInterfaceCoeffs(coeffs.begin());
 
         result = sys.solve
         (
@@ -185,8 +319,9 @@ Foam::solverPerformance Foam::gpuLduSolver::solveCpu
     if (warned.insert(type()))
     {
         WarningInFunction
-            << type() << " does not yet support parallel runs or coupled "
-            << "interfaces; falling back to " << fallbackSolver
+            << type() << " does not yet support coupled interfaces other"
+            << " than processor patches (e.g. cyclic); falling back to "
+            << fallbackSolver
             << " for these solves (first: " << fieldName_ << ")" << endl;
     }
 

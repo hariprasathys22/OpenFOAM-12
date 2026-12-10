@@ -415,6 +415,35 @@ MPI overhead (~50 cells/rank) + ASCII writes every 0.1 s (~640k files). The
 GPU cannot help at this size; run on 1–4 cores with binary writes first.
 Source of the two custom pieces was not in the case folder.
 
+### Casting on the GPU: demo-2 (NovaDesign, 72,526 metal/air + 116,709 mould cells)
+
+Same case on one CPU core (`foamMultiRun`) and on the RTX 5060, the
+original tolerances (`p_rgh` GAMG 1e-7/relTol 0.05, `T` 1e-7/relTol 0.01):
+
+| Phase | Steps | CPU (1 core) | GPU | Speed-up |
+|---|---|---|---|---|
+| Filling 0 → 6.5 s (`gpuCastingFoam`) | 10,054 / 10,265 | 2,537 s | 331 s | 7.7× |
+| Cooling 6.5 → 348 s (`gpuSolidificationFoam`) | 11,278 | 2,303 s | 225 s | 10.2× |
+
+Exactness was checked with all linear solvers converged to 1e-13..1e-14:
+
+- each filling operator against OpenFOAM with `gpuVoFOperatorTest`
+  (interface, MULES step, momentum matrix, pressure corrector): round-off,
+  or the linear solver tolerance where a solve is involved;
+- 4 `gpuCastingFoam` steps from t = 1 against `foamMultiRun`: identical
+  time steps, energy initial residuals equal to 11–14 digits, U/phi 7e-10,
+  T 5e-11, alpha 2e-12;
+- the Phase 2 switch at the same step and time; Phase 2 equal to
+  `gpuSolidificationFoam` to round-off (T 1e-14).
+
+The case is chaotic: differences at the solver tolerance grow through the
+sloshing free surface (filling) and the steep fs(T) table (cooling). Two
+CPU runs that differ only in the `p_rgh` solver (GAMG vs PCG) differ as
+much as CPU vs GPU: alpha 50–56% relative L2 at t = 0.5–1 s with the
+original tolerances, metal volume 341.7 / 352.2 cm³ (CPU) vs 348.2 (GPU) at
+t = 0.5 s. Compare GPU and CPU runs by integral quantities (metal volume,
+mean temperatures, solidification time), not pointwise.
+
 ---
 
 ## 6. Gotchas learned
@@ -471,24 +500,19 @@ Source of the two custom pieces was not in the case folder.
 2. **Reduce host syncs**: check convergence every k iterations instead of
    every iteration; use CUDA Graphs for the iteration kernel sequence. Matters
    most for small meshes.
-3. **Keep data resident / GPU assembly**: *done for icoFoam*
-   (`gpuIcoFoam`, `cuda/gpuPisoSystem.cu`). Next, in order, reusing the same
-   mesh/field/assembly layer — the path to `incompressibleVoF`:
-   1. `fluidSolver` pieces: adjustable Δt (maxCo), `pimpleControl`
-      (nOuterCorrectors, Final solver dicts), relaxation;
-   2. `incompressibleFluid`-style PIMPLE with `linearUpwind`/`upwind`
-      (weights + explicit correction), `fixedFluxPressure` /
-      `constrainPressure`, time-varying BCs (`uniformFixedValue`,
-      `flowRateInletVelocity`, `inletOutlet`, `prghTotalPressure`);
-   3. `incompressibleVoF`: MULES explicit/limiter + `MULESCorr` implicit
-      upwind predictor, `interfaceCompression` (vanLeer), interface
-      properties (nHat, curvature, surface tension), `rho`/`rhoPhi`,
-      `p_rgh` buoyancy (`gh`, `ghf`), `fvc::reconstruct`;
-   4. energy equations + solidification source (needs the customer source);
-   5. `solid` region + `coupledTemperature` CHT coupling (two GPU systems).
-   Each step validated like `gpuIcoFoamTest` (same GPU solvers, round-off).
+3. **Keep data resident / GPU assembly**: *done* for icoFoam (`gpuIcoFoam`)
+   and for the whole casting workflow: `gpuSolidificationFoam` (cooling) and
+   `gpuCastingFoam` (filling + cooling, `cuda/gpuVoFSystem` +
+   `cuda/gpuSolidificationSystem` in filling mode), validated stage by
+   stage with `gpuVoFOperatorTest` and against `foamMultiRun` (section 5).
+   Remaining for the casting solver: a solidification stop criterion
+   (fraction solid of the metal cells, s/min(alpha, 1) ≥ 1), binary or less
+   frequent writes, fewer host syncs per step (residual checks, Courant
+   numbers).
 4. **Coupled interfaces**: handle cyclic patches on the GPU (interface
    coefficients in the SpMV) so cases like `pipeCyclic` don't fall back.
-5. **Multi-GPU / MPI**: processor-boundary halo exchange in the SpMV.
+5. **Multi-GPU / MPI**: processor-boundary halo exchange in the SpMV and in
+   the face loops of the VoF, momentum, pressure and energy kernels, for
+   both casting phases (next).
 6. **Regression tests**: *done*, `src/gpuLinearSolvers/test/gpuRegression`
    and `test/gpuIcoFoamTest`. Run them before/after every change.

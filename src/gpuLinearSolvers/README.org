@@ -182,6 +182,58 @@ identical iteration counts and time steps, and =T=, =T.air=, mould =T=,
 =alpha.metal.solid=, =Tmix= and =rho= agree to 1e-15 relative L2
 (round-off).
 
+** gpuCastingFoam: GPU filling and solidification of a casting run
+
+=gpuCastingFoam= (=applications/gpuCastingFoam=) runs the whole casting
+case of =gpuSolidificationFoam= on the GPU, starting at any time of the
+filling phase:
+#+begin_src sh
+    gpuCastingFoam                   # in the case directory, same set-up
+#+end_src
+
+Phase 1 (t < =fillingTime=) solves every time step on the GPU in the
+=foamMultiRun= sequence: Courant and interface Courant numbers and the time
+step (=maxCo=, =maxAlphaCo=, =maxDeltaT=, the mould diffusion number), the
+MULES alpha step (=cuda/gpuVoFSystem=: implicit upwind predictor,
+=interfaceCompression vanLeer= flux, limiter, interface normal and
+curvature), the mixture viscosity and density (=rhoTable=), the momentum
+matrix (Euler, =linearUpwind=, laminar stress, relaxation), the energy
+equations (=cuda/gpuSolidificationSystem= in filling mode: the
+alpha-dependent coefficients and the =coupledTemperature= coefficients are
+recomputed on the GPU each step, with upwind convection and the continuity
+error) and the =p_rgh= pressure corrector (=fixedFluxPressure=,
+=prghTotalPressure=, =flowRateInletVelocity=). At =fillingTime= it switches to
+Phase 2 as the fvModel does (zero fluxes, latent heat on) and continues as
+=gpuSolidificationFoam=. Fields are copied to the host only to be written.
+
+The alpha solve uses =GPUPBiCGStab=, =p_rgh= =GPUPCG= (AMG), each with the
+tolerances of its =fvSolution= entry (=p_rgh= for the first correctors,
+=p_rghFinal= for the last).
+
+Supported, beyond =gpuSolidificationFoam=: laminar (Stokes) flow,
+=div(phi,alpha) Gauss interfaceCompression vanLeer=,
+=div(rhoPhi,U) Gauss linearUpwind grad(U)=, =Gauss upwind= energy
+convection, =Gauss linear= gradients, =MULESCorr yes=, =nAlphaSubCycles 1=,
+=momentumPredictor no=; alpha =fixedValue=, =uniformFixedValue=,
+=zeroGradient=, =inletOutlet=; U =flowRateInletVelocity= (=massFlowRate=),
+=fixedValue=, =noSlip=, =zeroGradient=; =p_rgh= =fixedFluxPressure=,
+=prghTotalPressure=, =fixedValue=, =zeroGradient=; =T.<phase2>=
+=inletOutlet= with flux.
+
+Validation (NovaDesign demo-2, 72k metal/air + 117k mould cells, all
+linear solvers converged to 1e-13..1e-14):
+- the GPU operators against OpenFOAM, one stage at a time, with
+  =gpuVoFOperatorTest= (interface, MULES step, momentum matrix, pressure
+  corrector): round-off, or the linear solver tolerance where a solve is
+  involved;
+- 4 filling steps from t = 1 against =foamMultiRun=: identical time steps,
+  energy initial residuals equal to 11-14 digits, U and phi equal to 7e-10,
+  T to 5e-11, alpha to 2e-12;
+- over longer runs the sloshing metal amplifies these differences by the
+  same amount as a CPU-only run with another =p_rgh= solver;
+- the switch to Phase 2 happens at the same step and time;
+- Phase 2 equals =gpuSolidificationFoam= to round-off.
+
 ** Regression tests
 
 =test/gpuRegression= builds the pitzDaily case on the standard (x1, 12k

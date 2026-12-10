@@ -57,7 +57,7 @@ then
 fi
 rm -f "$buildDir/cmathTest.cu" "$buildDir/cmathTest.o" "$buildDir/cmathTest.log"
 
-cudaSrc="cuda/gpuLduSystem.cu cuda/gpuPisoSystem.cu cuda/gpuSolidificationSystem.cu"
+cudaSrc="cuda/gpuLduSystem.cu cuda/gpuPisoSystem.cu cuda/gpuSolidificationSystem.cu cuda/gpuVoFSystem.cu"
 cudaLib=$FOAM_LIBBIN/libgpuLinearSolversCuda.so
 
 # Rebuild if any CUDA source or interface header is newer than the library
@@ -80,5 +80,6 @@ wmake $targetType || exit 1
 # Applications using the GPU library
 wmake $targetType applications/gpuIcoFoam
 wmake $targetType applications/gpuSolidificationFoam
+wmake $targetType applications/gpuVoFOperatorTest
 
 #------------------------------------------------------------------------------

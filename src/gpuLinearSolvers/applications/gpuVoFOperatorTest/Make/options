@@ -1,0 +1,13 @@
+EXE_INC = \
+    -I$(FOAM_SOLVERS)/foamMultiRun/regionSolvers \
+    -I$(FOAM_SOLVERS)/foamMultiRun \
+    -I$(LIB_SRC)/gpuLinearSolvers/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+EXE_LIBS = \
+    -lfiniteVolume \
+    -lmeshTools \
+    -lfvModels \
+    -lfvConstraints \
+    -L$(FOAM_LIBBIN) -lgpuLinearSolvers -lgpuLinearSolversCuda

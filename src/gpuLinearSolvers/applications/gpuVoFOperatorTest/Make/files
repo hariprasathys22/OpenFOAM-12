@@ -1,0 +1,6 @@
+REGION_SOLVERS = $(FOAM_SOLVERS)/foamMultiRun
+
+gpuVoFOperatorTest.C
+$(REGION_SOLVERS)/regionSolvers/regionSolvers.C
+
+EXE = $(FOAM_APPBIN)/gpuVoFOperatorTest

@@ -3,6 +3,8 @@ cd ${0%/*} || exit 1    # Run from this directory
 
 wclean
 wclean applications/gpuIcoFoam
+wclean applications/gpuSolidificationFoam
+wclean applications/gpuVoFOperatorTest
 rm -f "$FOAM_LIBBIN/libgpuLinearSolversCuda.so"
 rm -rf "$WM_PROJECT_DIR/platforms/$WM_OPTIONS/src/gpuLinearSolvers/cudaInclude"
 

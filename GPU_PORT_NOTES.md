@@ -173,8 +173,12 @@ build it on machines without CUDA.
   SpMV. After the fix `mixed` = `double` iteration count (5882 vs 5881).
 - **Few host syncs.** Solver scalars live in a device `Scalars` struct;
   reductions use warp shuffles + one `atomicAdd` per block; tiny
-  `<<<1,1>>>` kernels update α/β. One `cudaMemcpy` D2H per iteration to test
-  convergence.
+  `<<<1,1>>>` kernels update α/β. One small download per iteration to test
+  convergence, before the preconditioner so that no V-cycle is wasted.
+- **Fast readback** (`cuda/gpuReadback.H`). Under WSL2 a blocking D2H
+  `cudaMemcpy` (pageable, pinned or async + wait) costs ~80 µs per call; a
+  kernel writing to pinned memory that the host polls costs ~23 µs. Used for
+  all downloads ≤ 8 KB.
 - **CPU fallback.** `gpuSupported()` returns false for `Pstream::parRun()` or
   any set interface (cyclic, AMI, processor…). Then `solveCpu()` builds the
   CPU `PCG`/`PBiCGStab` with DIC/DILU and warns once per solver type.
@@ -345,9 +349,9 @@ Unsmoothed-aggregation AMG V-cycle as the PCG preconditioner, all in
   `coarsen` builds the coarse CSR pattern, the Galerkin map (coarse entry ←
   list of fine CSR entries) and aggregate member lists. All uploaded once.
 - **Per matrix (GPU)**: coarse values = `gatherSumKernel` over the Galerkin
-  map (deterministic, no atomics), `csrInvDiagKernel`, `toSingleKernel` (same
-  row-sum preserving FP32 copy as the fine level), Gershgorin bound per level
-  (one download for all levels). The coarsest matrix is downloaded, inverted
+  map (deterministic, no atomics), `updateLevelKernel` (inverse diagonal, same
+  row-sum preserving FP32 copy as the fine level, Gershgorin bound; one
+  download for all levels). The coarsest matrix is downloaded, inverted
   by Gauss-Jordan on the host (`invertDense`) and uploaded (FP64 + FP32).
 - **V-cycle**: Chebyshev pre-smoothing from 0 (degree `amgSmootherDegree`,
   interval [λ/`amgSmootherRatio`, λ]), residual, restriction = gather over
@@ -355,6 +359,10 @@ Unsmoothed-aggregation AMG V-cycle as the PCG preconditioner, all in
   Chebyshev post-smoothing from x (`chebyshevInitFromKernel`). Coarsest:
   dense mat-vec. Same polynomial pre/post + exact coarse solve → symmetric,
   valid for CG. Then `dotKernel` for r·z.
+  With the default degree 2 the operations are combined (`combinedCycle`), and
+  the levels ≤ 2048 cells run in one kernel (`tailKernel`). With `mixed` the
+  V-cycle is FP32 inside the FP64 PCG (same iteration counts; FP64 throughput
+  is the limit of `tailKernel` on GeForce GPUs).
 - Validation: `amgCoarsestSize` ≤ 1024 (host dense inverse is O(n³) per
   matrix); Chebyshev/AMG with GPUPBiCGStab is a fatal error.
 
@@ -422,8 +430,20 @@ original tolerances (`p_rgh` GAMG 1e-7/relTol 0.05, `T` 1e-7/relTol 0.01):
 
 | Phase | Steps | CPU (1 core) | GPU | Speed-up |
 |---|---|---|---|---|
-| Filling 0 → 6.5 s (`gpuCastingFoam`) | 10,054 / 10,265 | 2,537 s | 331 s | 7.7× |
+| Filling 0 → 6.5 s (`gpuCastingFoam`) | 10,054 / 9,551 | 2,537 s | 187 s | 13.6× |
 | Cooling 6.5 → 348 s (`gpuSolidificationFoam`) | 11,278 | 2,303 s | 225 s | 10.2× |
+
+The filling time was 331 s (10,265 steps, 32.2 → 19.6 ms/step) before the
+launch/sync optimisation: fast readback, combined FP32 V-cycle, convergence
+test before the preconditioner, pressure matrix and AMG hierarchy kept over the
+correctors (rAUf is fixed), device arrays used in place. The cooling time above
+is from before it; a 652-step cooling benchmark went from 10.0 to 6.8 s.
+
+**Known issue**: filling runs occasionally stop with "A bound fvConstraint
+would modify T or T.air" (2 of 8 runs from t = 0, one before and one after the
+optimisation; the CPU run never bounds). The bound is not implemented on the
+GPU, only checked. Both stops followed a T solve that ended near 4e-8, so the
+1e-7 tolerance is a likely cause (not confirmed).
 
 Exactness was checked with all linear solvers converged to 1e-13..1e-14:
 
@@ -530,8 +550,8 @@ digits from run to run (atomicAdd reductions).
    order:
    - K-cycle / scaled coarse correction (needs flexible CG) to bring the
      iteration count (89) closer to GAMG's (42);
-   - fuse residual + restriction and smoother kernels; CUDA Graph for the
-     V-cycle (57k launches per 5 steps);
+   - CUDA Graph for the V-cycle (its kernels are already combined; fusing
+     residual + restriction into one kernel was slower);
    - GPU dense inverse or Cholesky for the coarsest level;
    - AMG for `GPUPBiCGStab` (U, k, epsilon) with a nonsymmetric smoother.
    Also done: Chebyshev polynomial preconditioning.

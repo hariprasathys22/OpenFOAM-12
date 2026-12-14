@@ -24,6 +24,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "gpuSolidificationSystem.H"
+#include "gpuReadback.H"
 
 #include <cuda_runtime.h>
 
@@ -134,7 +135,7 @@ public:
         {
             GPU_CHECK
             (
-                cudaMemcpy(host, ptr_, n*sizeof(T), cudaMemcpyDeviceToHost)
+                readback(host, ptr_, n*sizeof(T))
             );
         }
     }

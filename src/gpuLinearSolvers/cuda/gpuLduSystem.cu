@@ -24,6 +24,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "gpuLduSystem.H"
+#include "gpuReadback.H"
 
 #include <cuda_runtime.h>
 
@@ -194,7 +195,7 @@ public:
         {
             GPU_CHECK
             (
-                cudaMemcpy(host, ptr_, n*sizeof(T), cudaMemcpyDeviceToHost)
+                readback(host, ptr_, n*sizeof(T))
             );
         }
     }
@@ -218,7 +219,8 @@ public:
 
 // * * * * * * * * * * * * * * * * Reductions  * * * * * * * * * * * * * * * //
 
-__device__ inline double warpSum(double v)
+template<class T>
+__device__ inline T warpSum(T v)
 {
     for (int offset = 16; offset > 0; offset >>= 1)
     {
@@ -1027,28 +1029,6 @@ __global__ void gatherSumKernel
 }
 
 
-//- Inverse diagonal of a CSR matrix
-__global__ void csrInvDiagKernel
-(
-    const int n,
-    const int* __restrict__ rowPtr,
-    const int* __restrict__ col,
-    const double* __restrict__ vals,
-    double* __restrict__ invD
-)
-{
-    GRID_STRIDE(i, n)
-    {
-        double d = 0;
-        for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
-        {
-            if (col[k] == i) d = vals[k];
-        }
-        invD[i] = d != 0 ? 1.0/d : 1.0;
-    }
-}
-
-
 //- r = b - A x
 template<class TA, class TV>
 __global__ void residualVecKernel
@@ -1135,6 +1115,426 @@ __global__ void denseMatVecKernel
         }
         x[i] = sum;
     }
+}
+
+
+// Combined AMG kernels: the operations of the kernels above with fewer kernel
+// launches and memory passes, for the degree 2 smoother. They evaluate the same
+// expressions as the separate kernels. The row functions are shared with the
+// single kernel for the coarse levels.
+
+//- Residual b - A x, row i
+template<class TA, class TV>
+__device__ inline TV residualRow
+(
+    const int i,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const TA* __restrict__ vals,
+    const TV* __restrict__ diagCorr,
+    const TV* __restrict__ x,
+    const TV* __restrict__ b
+)
+{
+    TV Ax = diagCorr ? diagCorr[i]*x[i] : TV(0);
+    for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+    {
+        Ax += static_cast<TV>(vals[k])*x[col[k]];
+    }
+    return b[i] - Ax;
+}
+
+
+//- Restriction of the residual r to aggregate I
+template<class TV>
+__device__ inline TV restrictRow
+(
+    const int I,
+    const int* __restrict__ aggPtr,
+    const int* __restrict__ aggCells,
+    const TV* __restrict__ r
+)
+{
+    TV sum = 0;
+    for (int m = aggPtr[I]; m < aggPtr[I + 1]; m++)
+    {
+        sum += r[aggCells[m]];
+    }
+    return sum;
+}
+
+
+//- Prolongation, residual and first Chebyshev step, row i:
+//  prolongAddKernel, residualVecKernel and chebyshevInitFromKernel.
+//  Returns the iterate and sets the correction di.
+template<class TA, class TV>
+__device__ inline TV prolongSmoothRow
+(
+    const int i,
+    const int* __restrict__ agg,
+    const TV* __restrict__ xc,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const TA* __restrict__ vals,
+    const TV* __restrict__ diagCorr,
+    const TA* __restrict__ invD,
+    const TV* __restrict__ b,
+    const TV* __restrict__ x,
+    const TV invTheta,
+    TV& di
+)
+{
+    const TV xi = x[i] + xc[agg[i]];
+
+    TV Ax = diagCorr ? diagCorr[i]*xi : TV(0);
+    for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+    {
+        const int j = col[k];
+        const TV xj = x[j] + xc[agg[j]];
+        Ax += static_cast<TV>(vals[k])*xj;
+    }
+
+    di = static_cast<TV>(invD[i])*(b[i] - Ax)*invTheta;
+    return xi + di;
+}
+
+
+//- Second and last step of the degree 2 Chebyshev iteration from zero, where
+//  z0 = d0 = D^-1 b/theta is the first iterate and correction
+template<class TA, class TV>
+__global__ void chebyshevSecondKernel
+(
+    const int n,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const TA* __restrict__ vals,
+    const TV* __restrict__ diagCorr,
+    const TA* __restrict__ invD,
+    const TV* __restrict__ b,
+    const TV* __restrict__ z0,
+    const TV c1,
+    const TV c2,
+    TV* __restrict__ x
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        const TV r = residualRow(i, rowPtr, col, vals, diagCorr, z0, b);
+        x[i] = z0[i] + (c1*z0[i] + c2*static_cast<TV>(invD[i])*r);
+    }
+}
+
+
+//- Restriction of the residual and first Chebyshev step of the coarse level:
+//  gatherSumKernel and chebyshevInitKernel
+template<class TA, class TV>
+__global__ void restrictInitKernel
+(
+    const int nc,
+    const int* __restrict__ aggPtr,
+    const int* __restrict__ aggCells,
+    const TV* __restrict__ r,
+    const TA* __restrict__ invDc,
+    const TV invTheta,
+    TV* __restrict__ bc,
+    TV* __restrict__ z0
+)
+{
+    GRID_STRIDE(I, nc)
+    {
+        const TV b = restrictRow(I, aggPtr, aggCells, r);
+        bc[I] = b;
+        z0[I] = static_cast<TV>(invDc[I])*b*invTheta;
+    }
+}
+
+
+template<class TA, class TV>
+__global__ void prolongSmoothKernel
+(
+    const int n,
+    const int* __restrict__ agg,
+    const TV* __restrict__ xc,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const TA* __restrict__ vals,
+    const TV* __restrict__ diagCorr,
+    const TA* __restrict__ invD,
+    const TV* __restrict__ b,
+    const TV* __restrict__ x,
+    const TV invTheta,
+    TV* __restrict__ d,
+    TV* __restrict__ z
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        TV di;
+        z[i] = prolongSmoothRow
+        (
+            i, agg, xc, rowPtr, col, vals, diagCorr, invD, b, x, invTheta, di
+        );
+        d[i] = di;
+    }
+}
+
+
+//- Inverse diagonal, single precision form (see toSingleKernel) and Gershgorin
+//  bound (see gershgorinKernel) of a coarse matrix
+__global__ void updateLevelKernel
+(
+    const int n,
+    const int* __restrict__ rowPtr,
+    const int* __restrict__ col,
+    const double* __restrict__ vals64,
+    double* __restrict__ invD64,
+    float* __restrict__ vals32,
+    float* __restrict__ invD32,
+    double* __restrict__ diagCorr,
+    unsigned long long* __restrict__ maxBits
+)
+{
+    double bound = 0;
+
+    GRID_STRIDE(i, n)
+    {
+        double rowSum = 0;
+        double offDiagRounded = 0;
+        double absSum = 0;
+        double diag = 0;
+
+        for (int k = rowPtr[i]; k < rowPtr[i + 1]; k++)
+        {
+            const double v = vals64[k];
+            const float vf = static_cast<float>(v);
+            vals32[k] = vf;
+
+            rowSum += v;
+            absSum += fabs(v);
+
+            if (col[k] == i)
+            {
+                diag = v;
+            }
+            else
+            {
+                offDiagRounded += static_cast<double>(vf);
+            }
+        }
+
+        const double diagAdj = rowSum - offDiagRounded;
+
+        invD64[i] = diag != 0 ? 1.0/diag : 1.0;
+        diagCorr[i] = diagAdj - static_cast<double>(static_cast<float>(diag));
+        invD32[i] = static_cast<float>(diagAdj != 0 ? 1.0/diagAdj : 1.0);
+
+        bound = fmax(bound, diag != 0 ? absSum/fabs(diag) : absSum);
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        bound = fmax(bound, __shfl_down_sync(0xffffffff, bound, offset));
+    }
+
+    if ((threadIdx.x & 31) == 0)
+    {
+        atomicMax
+        (
+            maxBits,
+            static_cast<unsigned long long>(__double_as_longlong(bound))
+        );
+    }
+}
+
+
+//- Largest level handled by the single coarse level kernel, its block size
+//  and its maximum number of levels
+constexpr int tailMaxCells = 2048;
+constexpr int tailBlockSize = 1024;
+constexpr int tailMaxLevels = 8;
+
+
+//- One level of the coarse part of the V-cycle
+template<class TA, class TV>
+struct TailLevel
+{
+    int n;
+    const int* rowPtr;
+    const int* col;
+    const TA* vals;
+    const TA* invD;
+    const TV* diagCorr;
+    const int* agg;
+    const int* aggPtr;
+    const int* aggCells;
+    const TV* b;
+    TV* bMutable;
+    TV* x;
+    TV* t;
+    TV* d;
+    TV invTheta, c1, c2;
+};
+
+
+//- Coarse part of the V-cycle, passed to the kernel by value
+template<class TA, class TV>
+struct Tail
+{
+    int nLevels;
+
+    //- Dense inverse of the last level, null if it is only smoothed
+    const TA* Ainv;
+
+    TailLevel<TA, TV> level[tailMaxLevels];
+};
+
+
+//- V-cycle of the small coarse levels in one block, given b and the first
+//  Chebyshev iterate d of its finest level. The levels are too small to use
+//  the GPU, so that the cost of separate kernels is that of their launches.
+template<class TA, class TV>
+__global__ void tailKernel(const Tail<TA, TV> T)
+{
+    const int last = T.nLevels - 1;
+
+    #define TAIL_FOR(i, n)                                                     \
+        for (int i = threadIdx.x; i < (n); i += blockDim.x)
+
+    for (int l = 0; l <= last; l++)
+    {
+        const TailLevel<TA, TV>& L = T.level[l];
+
+        if (l == last && T.Ainv)
+        {
+            // One row per warp, the columns distributed over its lanes
+            const int lane = threadIdx.x & 31;
+            const int nWarps = blockDim.x >> 5;
+
+            for (int i = threadIdx.x >> 5; i < L.n; i += nWarps)
+            {
+                const TA* row = T.Ainv + static_cast<std::size_t>(i)*L.n;
+                TV sum = 0;
+                for (int j = lane; j < L.n; j += 32)
+                {
+                    sum += static_cast<TV>(row[j])*L.b[j];
+                }
+                sum = warpSum(sum);
+                if (lane == 0) L.x[i] = sum;
+            }
+            __syncthreads();
+            break;
+        }
+
+        TAIL_FOR(i, L.n)
+        {
+            const TV r = residualRow
+            (
+                i, L.rowPtr, L.col, L.vals, L.diagCorr,
+                static_cast<const TV*>(L.d), L.b
+            );
+            L.x[i] =
+                L.d[i]
+              + (L.c1*L.d[i] + L.c2*static_cast<TV>(L.invD[i])*r);
+        }
+        __syncthreads();
+
+        if (l < last)
+        {
+            const TailLevel<TA, TV>& C = T.level[l + 1];
+
+            TAIL_FOR(i, L.n)
+            {
+                L.t[i] = residualRow
+                (
+                    i, L.rowPtr, L.col, L.vals, L.diagCorr,
+                    static_cast<const TV*>(L.x), L.b
+                );
+            }
+            __syncthreads();
+
+            TAIL_FOR(I, C.n)
+            {
+                const TV b = restrictRow
+                (
+                    I, L.aggPtr, L.aggCells, static_cast<const TV*>(L.t)
+                );
+                C.bMutable[I] = b;
+                C.d[I] = static_cast<TV>(C.invD[I])*b*C.invTheta;
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int l = last - 1; l >= 0; l--)
+    {
+        const TailLevel<TA, TV>& L = T.level[l];
+        const TV* xc = T.level[l + 1].x;
+
+        TAIL_FOR(i, L.n)
+        {
+            TV di;
+            L.t[i] = prolongSmoothRow
+            (
+                i, L.agg, xc, L.rowPtr, L.col, L.vals, L.diagCorr, L.invD,
+                L.b, static_cast<const TV*>(L.x), L.invTheta, di
+            );
+            L.d[i] = di;
+        }
+        __syncthreads();
+
+        TAIL_FOR(i, L.n)
+        {
+            const TV r = residualRow
+            (
+                i, L.rowPtr, L.col, L.vals, L.diagCorr,
+                static_cast<const TV*>(L.t), L.b
+            );
+            L.x[i] =
+                L.t[i]
+              + (L.c1*L.d[i] + L.c2*static_cast<TV>(L.invD[i])*r);
+        }
+        __syncthreads();
+    }
+
+    #undef TAIL_FOR
+}
+
+
+//- b = r in single precision
+__global__ void toSingleVectorKernel
+(
+    const int n,
+    const double* __restrict__ r,
+    float* __restrict__ b
+)
+{
+    GRID_STRIDE(i, n)
+    {
+        b[i] = static_cast<float>(r[i]);
+    }
+}
+
+
+//- z = x in double precision, rzAcc += r.z
+__global__ void toDoubleDotKernel
+(
+    const int n,
+    const double* __restrict__ r,
+    const float* __restrict__ x,
+    double* __restrict__ z,
+    double* __restrict__ rzAcc
+)
+{
+    double rz = 0;
+
+    GRID_STRIDE(i, n)
+    {
+        const double zi = static_cast<double>(x[i]);
+        z[i] = zi;
+        rz += r[i]*zi;
+    }
+
+    blockAtomicAdd(rz, rzAcc);
 }
 
 
@@ -1483,6 +1883,9 @@ struct AmgLevel
     DeviceArray<double> vals64, invD64, diagCorr;
     DeviceArray<float> vals32, invD32;
 
+    // Host copy of the pattern, kept for the coarsest level only
+    std::vector<int> hostRowPtr, hostCol;
+
     // Galerkin map from the coefficients of the next finer level
     DeviceArray<int> galPtr, galIdx;
 
@@ -1546,6 +1949,11 @@ struct LduSystem::Impl
     // Double precision solution vectors
     DeviceArray<double> x, b, r;
 
+    // Solution and source of the current solve: x and b or, if possible, the
+    // device arrays of the caller
+    double* xs = nullptr;
+    const double* bs = nullptr;
+
     DeviceArray<Scalars> scalars;
 
     // Gershgorin bound of the eigenvalues of D^-1 A, < 0 if not evaluated
@@ -1569,6 +1977,10 @@ struct LduSystem::Impl
 
     // Dense inverse of the coarsest matrix, if it is the direct solver
     bool amgDense = false;
+    //  and its device copies, uploaded when first used
+    std::vector<double> hostDense;
+    bool dense64Valid = false;
+    bool dense32Valid = false;
     DeviceArray<double> amgDense64;
     DeviceArray<float> amgDense32;
 
@@ -2040,11 +2452,22 @@ struct LduSystem::Impl
 
     const float* denseInverse(float*)
     {
+        if (!dense32Valid)
+        {
+            const std::vector<float> inv32(hostDense.begin(), hostDense.end());
+            amgDense32.upload(inv32.data(), inv32.size());
+            dense32Valid = true;
+        }
         return amgDense32.get();
     }
 
     const double* denseInverse(double*)
     {
+        if (!dense64Valid)
+        {
+            amgDense64.upload(hostDense.data(), hostDense.size());
+            dense64Valid = true;
+        }
         return amgDense64.get();
     }
 
@@ -2195,6 +2618,11 @@ struct LduSystem::Impl
         }
 
         amgDense = amg.back()->n <= coarsestSize;
+        if (amgDense)
+        {
+            amg.back()->hostRowPtr = cur.rowPtr;
+            amg.back()->hostCol = cur.col;
+        }
         amgBuilt = true;
         amgBuiltFor = std::make_pair(coarsestSize, pairPasses);
     }
@@ -2205,6 +2633,15 @@ struct LduSystem::Impl
     void updateAmg(const int smootherDegree, const double smootherRatio)
     {
         const int nLevels = static_cast<int>(amg.size());
+
+        // Gershgorin bounds of all levels, read with a single download
+        maxBits.resize(nLevels);
+        maxBits.zero();
+
+        gershgorinKernel<<<grid(nCells), blockSize>>>
+        (
+            nCells, rowPtr.get(), col.get(), vals64.get(), maxBits.get()
+        );
 
         for (int l = 1; l < nLevels; l++)
         {
@@ -2218,33 +2655,11 @@ struct LduSystem::Impl
                 C.vals64.get()
             );
 
-            csrInvDiagKernel<<<grid(C.n), blockSize>>>
+            updateLevelKernel<<<grid(C.n), blockSize>>>
             (
                 C.n, C.rowPtr.get(), C.col.get(), C.vals64.get(),
-                C.invD64.get()
-            );
-
-            toSingleKernel<<<grid(C.n), blockSize>>>
-            (
-                C.n, C.rowPtr.get(), C.col.get(), C.vals64.get(),
-                C.vals32.get(), C.invD32.get(), C.diagCorr.get()
-            );
-        }
-        GPU_CHECK_LAUNCH();
-
-        // Gershgorin bounds of all levels with a single download
-        maxBits.resize(nLevels);
-        maxBits.zero();
-
-        for (int l = 0; l < nLevels; l++)
-        {
-            const int n = l == 0 ? nCells : amg[l]->n;
-            gershgorinKernel<<<grid(n), blockSize>>>
-            (
-                n,
-                l == 0 ? rowPtr.get() : amg[l]->rowPtr.get(),
-                l == 0 ? col.get() : amg[l]->col.get(),
-                l == 0 ? vals64.get() : amg[l]->vals64.get(),
+                C.invD64.get(),
+                C.vals32.get(), C.invD32.get(), C.diagCorr.get(),
                 maxBits.get() + l
             );
         }
@@ -2268,21 +2683,11 @@ struct LduSystem::Impl
         {
             AmgLevel& C = *amg.back();
 
-            std::vector<int> rp(C.n + 1), cl(C.nnz);
+            const std::vector<int>& rp = C.hostRowPtr;
+            const std::vector<int>& cl = C.hostCol;
             std::vector<double> v(C.nnz);
 
-            if (nLevels == 1)
-            {
-                rowPtr.download(rp.data(), C.n + 1);
-                col.download(cl.data(), C.nnz);
-                vals64.download(v.data(), C.nnz);
-            }
-            else
-            {
-                C.rowPtr.download(rp.data(), C.n + 1);
-                C.col.download(cl.data(), C.nnz);
-                C.vals64.download(v.data(), C.nnz);
-            }
+            (nLevels == 1 ? vals64 : C.vals64).download(v.data(), C.nnz);
 
             std::vector<double> dense(static_cast<std::size_t>(C.n)*C.n, 0);
             for (int i = 0; i < C.n; i++)
@@ -2293,11 +2698,9 @@ struct LduSystem::Impl
                 }
             }
 
-            const std::vector<double> inv = invertDense(C.n, dense);
-            const std::vector<float> inv32(inv.begin(), inv.end());
-
-            amgDense64.upload(inv.data(), inv.size());
-            amgDense32.upload(inv32.data(), inv32.size());
+            hostDense = invertDense(C.n, dense);
+            dense64Valid = false;
+            dense32Valid = false;
         }
 
         amgValuesValid = true;
@@ -2305,9 +2708,187 @@ struct LduSystem::Impl
     }
 
 
-    //- x = M^-1 b by the AMG V-cycle from level l
+    //- The V-cycle from level l0 in a single kernel, for small levels and the
+    //  degree 2 smoother. b and x are the vectors of level l0, with the first
+    //  Chebyshev iterate in its work vector d.
     template<class TA, class TV>
-    void vCycle(const int l, const TV* b, TV* x)
+    void tailCycle(const int l0, const TV* b, TV* x)
+    {
+        const int nLevels = static_cast<int>(amg.size());
+
+        Tail<TA, TV> T;
+        T.nLevels = nLevels - l0;
+        T.Ainv =
+            amgDense ? denseInverse(static_cast<TA*>(nullptr)) : nullptr;
+
+        for (int l = l0; l < nLevels; l++)
+        {
+            AmgLevel& L = *amg[l];
+            const MatrixView<TA, TV> M = levelView<TA, TV>(l);
+            AmgVectors<TV>& v = L.vec(static_cast<TV*>(nullptr));
+            v.resize(M.n);
+
+            TailLevel<TA, TV>& t = T.level[l - l0];
+            t.n = M.n;
+            t.rowPtr = M.rowPtr;
+            t.col = M.col;
+            t.vals = M.vals;
+            t.invD = M.invD;
+            t.diagCorr = M.diagCorr;
+            t.agg = L.agg.get();
+            t.aggPtr = L.aggPtr.get();
+            t.aggCells = L.aggCells.get();
+            t.bMutable = l == l0 ? nullptr : v.b.get();
+            t.b = l == l0 ? b : v.b.get();
+            t.x = l == l0 ? x : v.x.get();
+            t.t = v.t.get();
+            t.d = v.d.get();
+            t.invTheta = static_cast<TV>(L.smoother.invTheta);
+            t.c1 = static_cast<TV>(L.smoother.c1[1]);
+            t.c2 = static_cast<TV>(L.smoother.c2[1]);
+        }
+
+        tailKernel<TA, TV><<<1, tailThreads<TA, TV>()>>>(T);
+    }
+
+
+    //- Block size of the tail kernel, limited by its register use
+    template<class TA, class TV>
+    static int tailThreads()
+    {
+        static int nThreads = 0;
+
+        if (!nThreads)
+        {
+            cudaFuncAttributes attr;
+            GPU_CHECK(cudaFuncGetAttributes(&attr, tailKernel<TA, TV>));
+            nThreads =
+                std::max(32, std::min(tailBlockSize, attr.maxThreadsPerBlock))
+               /32*32;
+        }
+
+        return nThreads;
+    }
+
+
+    //- x = M^-1 b by the AMG V-cycle from level l and, if rzAcc is not null,
+    //  rzAcc += b.x
+    template<class TA, class TV>
+    void vCycle(const int l, const TV* b, TV* x, double* rzAcc = nullptr)
+    {
+        AmgLevel& L = *amg[l];
+        const int nLevels = static_cast<int>(amg.size());
+
+        if (L.smoother.degree == 2 && l < nLevels - 1)
+        {
+            // First Chebyshev step from x = 0
+            AmgVectors<TV>& v = L.vec(static_cast<TV*>(nullptr));
+            v.resize(L.n);
+
+            chebyshevInitKernel<TA, TV><<<grid(L.n), blockSize>>>
+            (
+                L.n, levelView<TA, TV>(l).invD, b,
+                static_cast<TV>(L.smoother.invTheta),
+                v.d.get(), v.t.get(), nullptr
+            );
+
+            combinedCycle<TA, TV>(l, b, x, rzAcc);
+            return;
+        }
+
+        separateCycle<TA, TV>(l, b, x);
+        if (rzAcc) addDot(L.n, b, x, rzAcc);
+    }
+
+
+    //- acc += a.b
+    template<class TV>
+    void addDot(const int n, const TV* a, const TV* b, double* acc)
+    {
+        dotKernel<TV><<<grid(n), blockSize>>>(n, a, b, acc);
+    }
+
+
+    //- V-cycle from level l with the degree 2 smoother, given the first
+    //  Chebyshev iterate in the work vector d of the level
+    template<class TA, class TV>
+    void combinedCycle(const int l, const TV* b, TV* x, double* rzAcc)
+    {
+        AmgLevel& L = *amg[l];
+        const int nLevels = static_cast<int>(amg.size());
+        const bool coarsest = l == nLevels - 1;
+
+        if (L.n <= tailMaxCells && nLevels - l <= tailMaxLevels)
+        {
+            tailCycle<TA, TV>(l, b, x);
+            if (rzAcc) addDot(L.n, b, x, rzAcc);
+            return;
+        }
+
+        const MatrixView<TA, TV> M = levelView<TA, TV>(l);
+        const ChebyshevCoeffs& c = L.smoother;
+        const int g = grid(M.n);
+
+        if (coarsest && amgDense)
+        {
+            separateCycle<TA, TV>(l, b, x);
+            return;
+        }
+
+        AmgVectors<TV>& v = L.vec(static_cast<TV*>(nullptr));
+        v.resize(M.n);
+
+        const TV c1 = static_cast<TV>(c.c1[1]);
+        const TV c2 = static_cast<TV>(c.c2[1]);
+
+        // Pre-smoothing
+        chebyshevSecondKernel<TA, TV><<<g, blockSize>>>
+        (
+            M.n, M.rowPtr, M.col, M.vals, M.diagCorr, M.invD, b,
+            v.d.get(), c1, c2, x
+        );
+
+        if (coarsest) return;
+
+        // Coarse grid correction
+        AmgLevel& C = *amg[l + 1];
+        AmgVectors<TV>& vc = C.vec(static_cast<TV*>(nullptr));
+        vc.resize(C.n);
+
+        residualVecKernel<TA, TV><<<g, blockSize>>>
+        (
+            M.n, M.rowPtr, M.col, M.vals, M.diagCorr, x, b, v.r.get()
+        );
+
+        restrictInitKernel<TA, TV><<<grid(C.n), blockSize>>>
+        (
+            C.n, L.aggPtr.get(), L.aggCells.get(), v.r.get(),
+            levelView<TA, TV>(l + 1).invD,
+            static_cast<TV>(C.smoother.invTheta), vc.b.get(), vc.d.get()
+        );
+
+        combinedCycle<TA, TV>(l + 1, vc.b.get(), vc.x.get(), nullptr);
+
+        // Prolongation and post-smoothing
+        prolongSmoothKernel<TA, TV><<<g, blockSize>>>
+        (
+            M.n, L.agg.get(), vc.x.get(),
+            M.rowPtr, M.col, M.vals, M.diagCorr, M.invD, b, x,
+            static_cast<TV>(c.invTheta), v.d.get(), v.t.get()
+        );
+
+        chebyshevStepKernel<TA, TV><<<g, blockSize>>>
+        (
+            M.n, M.rowPtr, M.col, M.vals, M.diagCorr, M.invD, b,
+            v.t.get(), x, v.d.get(), c1, c2, rzAcc
+        );
+    }
+
+
+    //- V-cycle from level l with a kernel per operation, for any smoother
+    //  degree and the coarsest level
+    template<class TA, class TV>
+    void separateCycle(const int l, const TV* b, TV* x)
     {
         AmgLevel& L = *amg[l];
         const MatrixView<TA, TV> M = levelView<TA, TV>(l);
@@ -2369,6 +2950,45 @@ struct LduSystem::Impl
     }
 
 
+    //- z = M^-1 r by an AMG V-cycle with matrix coefficients and vectors of
+    //  the same precision, rzAcc += r.z
+    template<class TA>
+    void amgPrecondition(const float* r, float* z, double* rzAcc)
+    {
+        vCycle<TA, float>(0, r, z, rzAcc);
+    }
+
+
+    //- As above for a double precision Krylov iteration. With the single
+    //  precision matrix the whole V-cycle is in single precision: it only
+    //  approximates the inverse, so this does not limit the accuracy of the
+    //  iteration, and the double precision throughput of most GPUs is low.
+    template<class TA>
+    void amgPrecondition(const double* r, double* z, double* rzAcc)
+    {
+        if (std::is_same<TA, double>::value)
+        {
+            vCycle<double, double>(0, r, z, rzAcc);
+            return;
+        }
+
+        AmgVectors<float>& v = amg[0]->vec32;
+        v.resize(nCells);
+
+        toSingleVectorKernel<<<grid(nCells), blockSize>>>
+        (
+            nCells, r, v.b.get()
+        );
+
+        vCycle<float, float>(0, v.b.get(), v.x.get());
+
+        toDoubleDotKernel<<<grid(nCells), blockSize>>>
+        (
+            nCells, r, v.x.get(), z, rzAcc
+        );
+    }
+
+
     //- z = M^-1 r with the Chebyshev or AMG preconditioner, rzAcc += r.z
     template<class TA, class TV>
     void precondition(const TV* r, Workspace<TV>& w, double* rzAcc)
@@ -2383,13 +3003,19 @@ struct LduSystem::Impl
         }
         else
         {
-            vCycle<TA, TV>(0, r, w.z.get());
-
-            dotKernel<TV><<<grid(nCells), blockSize>>>
-            (
-                nCells, r, w.z.get(), rzAcc
-            );
+            amgPrecondition<TA>(r, w.z.get(), rzAcc);
         }
+    }
+
+
+    //- Read the residual norm of the Krylov iteration. Returns true if the
+    //  iteration has to stop: zero residual or breakdown.
+    bool stop(double& l1, bool& breakdown) const
+    {
+        const Scalars h = readScalars();
+        l1 = h.l1;
+        breakdown = !std::isfinite(l1) || (l1 != 0 && h.breakdown);
+        return breakdown || l1 == 0;
     }
 
 
@@ -2508,17 +3134,41 @@ struct LduSystem::Impl
                     w.e.get(), w.rr.get(), w.z.get(), sp
                 );
 
+                GPU_CHECK_LAUNCH();
+
+                it++;
+
+                // Check convergence before the preconditioner, which only
+                // serves the next iteration
+                if (jacobi)
+                {
+                    reduce({&Scalars::rzNew, &Scalars::l1});
+                }
+                else
+                {
+                    reduce({&Scalars::l1});
+                }
+
+                if
+                (
+                    stop(finalL1, breakdown)
+                 || !(it < maxIt && (finalL1 > targetL1 || it < minIt))
+                )
+                {
+                    break;
+                }
+
                 if (!jacobi)
                 {
                     precondition<TA, TV>(w.rr.get(), w, &sp->rzNew);
+                    reduce({&Scalars::rzNew});
                 }
-
-                reduce({&Scalars::rzNew, &Scalars::l1});
 
                 pcgDirectionKernel<TV><<<g, blockSize>>>
                 (
                     n, w.z.get(), w.p.get(), sp
                 );
+                GPU_CHECK_LAUNCH();
             }
             else
             {
@@ -2562,26 +3212,11 @@ struct LduSystem::Impl
                 );
 
                 reduce({&Scalars::rhoNew, &Scalars::l1});
-            }
-            GPU_CHECK_LAUNCH();
+                GPU_CHECK_LAUNCH();
 
-            it++;
+                it++;
 
-            const Scalars h = readScalars();
-            finalL1 = h.l1;
-
-            if (!std::isfinite(finalL1))
-            {
-                breakdown = true;
-                break;
-            }
-
-            if (finalL1 == 0) break;
-
-            if (h.breakdown)
-            {
-                breakdown = true;
-                break;
+                if (stop(finalL1, breakdown)) break;
             }
         }
 
@@ -2594,7 +3229,7 @@ struct LduSystem::Impl
     {
         addCorrectionKernel<T><<<grid(nCells), blockSize>>>
         (
-            nCells, scale, work(static_cast<T*>(nullptr)).e.get(), x.get()
+            nCells, scale, work(static_cast<T*>(nullptr)).e.get(), xs
         );
         GPU_CHECK_LAUNCH();
     }
@@ -2602,13 +3237,13 @@ struct LduSystem::Impl
 
     double residualL1()
     {
-        exchange(x.get());
+        exchange(xs);
 
         scalars.zero();
         residualKernel<<<grid(nCells), blockSize>>>
         (
             nCells, rowPtrK(), colK(), vals64K(),
-            x.get(), b.get(), r.get(), &s()->l1
+            xs, bs, r.get(), &s()->l1
         );
         GPU_CHECK_LAUNCH();
 
@@ -2754,33 +3389,42 @@ void LduSystem::setCoeffs
 {
     Impl& d = *impl_;
 
-    d.diag.copyFrom(diag, d.nCells, onDevice);
-    d.upper.copyFrom(upper, d.nFaces, onDevice);
+    // The coefficients are only read here: use device arrays directly
+    const double* diagDev = diag;
+    const double* upperDev = upper;
+    const double* lowerDev = lower ? lower : upper;
 
-    const double* lowerDev = d.upper.get();
-    if (lower)
+    if (!onDevice)
     {
-        d.lower.copyFrom(lower, d.nFaces, onDevice);
-        lowerDev = d.lower.get();
+        d.diag.copyFrom(diag, d.nCells, false);
+        d.upper.copyFrom(upper, d.nFaces, false);
+        diagDev = d.diag.get();
+        upperDev = lowerDev = d.upper.get();
+
+        if (lower)
+        {
+            d.lower.copyFrom(lower, d.nFaces, false);
+            lowerDev = d.lower.get();
+        }
     }
 
     scatterDiagKernel<<<d.grid(d.nCells), blockSize>>>
     (
-        d.nCells, d.diag.get(), d.diagPos.get(), d.vals64.get()
+        d.nCells, diagDev, d.diagPos.get(), d.vals64.get()
     );
 
     if (d.nFaces)
     {
         scatterFacesKernel<<<d.grid(d.nFaces), blockSize>>>
         (
-            d.nFaces, d.upper.get(), lowerDev,
+            d.nFaces, upperDev, lowerDev,
             d.upperPos.get(), d.lowerPos.get(), d.vals64.get()
         );
     }
 
     invDiagKernel<double><<<d.grid(d.nCells), blockSize>>>
     (
-        d.nCells, d.diag.get(), d.invD64.get()
+        d.nCells, diagDev, d.invD64.get()
     );
 
     GPU_CHECK_LAUNCH();
@@ -2864,16 +3508,25 @@ Result LduSystem::solve
         );
     }
 
-    d.x.resize(n + d.nGhost);
-    GPU_CHECK
-    (
-        cudaMemcpy
+    // Device arrays are used in place, except x if it needs ghost entries
+    const bool copyX = !onDevice || d.nGhost;
+
+    if (copyX)
+    {
+        d.x.resize(n + d.nGhost);
+        GPU_CHECK
         (
-            d.x.get(), xIn, n*sizeof(double),
-            onDevice ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice
-        )
-    );
-    d.b.copyFrom(bIn, n, onDevice);
+            cudaMemcpy
+            (
+                d.x.get(), xIn, n*sizeof(double),
+                onDevice ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice
+            )
+        );
+    }
+    if (!onDevice) d.b.copyFrom(bIn, n, false);
+
+    d.xs = copyX ? d.x.get() : xIn;
+    d.bs = onDevice ? bIn : d.b.get();
 
     d.preconditioner = c.preconditioner;
 
@@ -2918,17 +3571,17 @@ Result LduSystem::solve
     // Initial residual and normalisation factor
     d.scalars.zero();
 
-    sumKernel<<<d.grid(n), blockSize>>>(n, d.x.get(), &d.s()->sumX);
+    sumKernel<<<d.grid(n), blockSize>>>(n, d.xs, &d.s()->sumX);
     GPU_CHECK_LAUNCH();
 
     d.reduce({&Scalars::sumX});
 
-    d.exchange(d.x.get());
+    d.exchange(d.xs);
 
     initialResidualKernel<<<d.grid(n), blockSize>>>
     (
         n, d.nAll(), d.rowPtrK(), d.colK(), d.vals64K(),
-        d.x.get(), d.b.get(), d.r.get(), d.s()
+        d.xs, d.bs, d.r.get(), d.s()
     );
     GPU_CHECK_LAUNCH();
 
@@ -3058,7 +3711,7 @@ Result LduSystem::solve
         }
     }
 
-    d.x.copyTo(xIn, n, onDevice);
+    if (copyX) d.x.copyTo(xIn, n, onDevice);
 
     return res;
 }

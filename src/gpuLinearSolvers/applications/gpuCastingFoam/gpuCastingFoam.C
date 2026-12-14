@@ -959,6 +959,8 @@ int main(int argc, char *argv[])
         )()()
        /(sm.V()*thermo.rho()()*thermo.Cp()())
     );
+    const scalar DiByDeltaTMax = gMax(DiByDeltaT);
+    const scalar DiByDeltaTMean = gAverage(DiByDeltaT);
 
 
     // * * * * * * * * * * * * Energy boundary conditions * * * * * * * * * * //
@@ -1677,10 +1679,9 @@ int main(int argc, char *argv[])
                     << "Interface Courant Number mean: " << 0.5*aCoMean*dt
                     << " max: " << alphaCoNum << endl;
 
-                const scalarField DiNumvf(DiByDeltaT*dt);
-                DiNum = gMax(DiNumvf);
+                DiNum = DiByDeltaTMax*dt;
                 solvers.setPrefix(solidi);
-                Info<< "Diffusion Number mean: " << gAverage(DiNumvf)
+                Info<< "Diffusion Number mean: " << DiByDeltaTMean*dt
                     << " max: " << DiNum << endl;
                 solvers.setGlobalPrefix();
             }

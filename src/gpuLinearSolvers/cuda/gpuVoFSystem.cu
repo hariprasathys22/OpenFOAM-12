@@ -24,6 +24,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "gpuVoFSystem.H"
+#include "gpuReadback.H"
 
 #include <cuda_runtime.h>
 
@@ -129,7 +130,7 @@ public:
         {
             GPU_CHECK
             (
-                cudaMemcpy(host, ptr_, size_*sizeof(T), cudaMemcpyDeviceToHost)
+                readback(host, ptr_, size_*sizeof(T))
             );
         }
     }
@@ -2680,6 +2681,9 @@ __global__ void courantKernel
     double* __restrict__ r
 )
 {
+    // Reduced over the cells of the thread, then the warp
+    double m0 = 0, m1 = 0, s2 = 0, s3 = 0, s4 = 0;
+
     GRID_STRIDE(c, n)
     {
         double s = 0;
@@ -2693,11 +2697,29 @@ __global__ void courantKernel
             ((a - 0.01) >= 0 ? 1.0 : 0.0)*((0.99 - a) >= 0 ? 1.0 : 0.0);
         const double sa = ni*s;
 
-        atomicMaxNonNeg(r, s/V[c]);
-        atomicMaxNonNeg(r + 1, sa/V[c]);
-        atomicAdd(r + 2, s);
-        atomicAdd(r + 3, sa);
-        atomicAdd(r + 4, V[c]);
+        m0 = fmax(m0, s/V[c]);
+        m1 = fmax(m1, sa/V[c]);
+        s2 += s;
+        s3 += sa;
+        s4 += V[c];
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        m0 = fmax(m0, __shfl_down_sync(0xffffffff, m0, offset));
+        m1 = fmax(m1, __shfl_down_sync(0xffffffff, m1, offset));
+        s2 += __shfl_down_sync(0xffffffff, s2, offset);
+        s3 += __shfl_down_sync(0xffffffff, s3, offset);
+        s4 += __shfl_down_sync(0xffffffff, s4, offset);
+    }
+
+    if ((threadIdx.x & 31) == 0)
+    {
+        atomicMaxNonNeg(r, m0);
+        atomicMaxNonNeg(r + 1, m1);
+        atomicAdd(r + 2, s2);
+        atomicAdd(r + 3, s3);
+        atomicAdd(r + 4, s4);
     }
 }
 
@@ -2741,6 +2763,9 @@ struct VoFSystem::Impl
     // Interface
     DevVector gradAlpha, gradAlphab;
     DevArray<double> nHatf, K, stf;
+
+    // Reductions of courantNumbers
+    DevArray<double> courant;
 
     // Alpha transport
     DevArray<double> alphaPhi;
@@ -3880,9 +3905,9 @@ void VoFSystem::courantNumbers
     double& alphaCoMean
 ) const
 {
-    const Impl& d = *impl_;
+    Impl& d = *impl_;
 
-    DevArray<double> r;
+    DevArray<double>& r = d.courant;
     r.upload(std::vector<double>(5, 0.0));
 
     courantKernel<<<d.grid(d.n), blockSize>>>
@@ -3895,7 +3920,7 @@ void VoFSystem::courantNumbers
     double h[5];
     GPU_CHECK
     (
-        cudaMemcpy(h, r.get(), 5*sizeof(double), cudaMemcpyDeviceToHost)
+        readback(h, r.get(), 5*sizeof(double))
     );
 
     if (d.comm)
@@ -4098,7 +4123,7 @@ void VoFSystem::updateFlowRateInlet
         double s = 0;
         GPU_CHECK
         (
-            cudaMemcpy(&s, d.avgU.get(), sizeof(double), cudaMemcpyDeviceToHost)
+            readback(&s, d.avgU.get(), sizeof(double))
         );
         d.comm->sum(&s, 1);
         const double avgU = flowRate/s;
@@ -4295,12 +4320,17 @@ void VoFSystem::pressureCorrector
         );
         GPU_CHECK_LAUNCH();
 
-        d.pEqn.setCoeffs(d.pDiag.get(), d.pUpper.get(), nullptr, true);
-
-        if (d.comm)
+        // The matrix depends on rAUf only, so it is the same for all
+        // correctors: keep it and its AMG hierarchy
+        if (corr == 1)
         {
-            d.gatherInterfaceCoeffs(d.pBc.get());
-            d.pEqn.setInterfaceCoeffs(d.ifCoeffs.get(), true);
+            d.pEqn.setCoeffs(d.pDiag.get(), d.pUpper.get(), nullptr, true);
+
+            if (d.comm)
+            {
+                d.gatherInterfaceCoeffs(d.pBc.get());
+                d.pEqn.setInterfaceCoeffs(d.ifCoeffs.get(), true);
+            }
         }
 
         const bool isFinal = finalIter && corr == nCorr;

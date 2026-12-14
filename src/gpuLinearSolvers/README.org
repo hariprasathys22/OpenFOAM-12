@@ -232,7 +232,13 @@ linear solvers converged to 1e-13..1e-14):
 - over longer runs the sloshing metal amplifies these differences by the
   same amount as a CPU-only run with another =p_rgh= solver;
 - the switch to Phase 2 happens at the same step and time;
-- Phase 2 equals =gpuSolidificationFoam= to round-off.
+- Phase 2 equals =gpuSolidificationFoam= to round-off;
+- the filling flow operators in parallel: =mpirun -np N gpuVoFOperatorTest
+  -parallel= on the metal/air region decomposed for 2 and 4 ranks (scotch,
+  199-562 processor faces per rank) against OpenFOAM's parallel results:
+  round-off as in serial (interface 5e-15, MULES step 1.5e-12, momentum
+  matrix 1.1e-16, Courant numbers 4e-16), pressure corrector 6e-10..1.4e-9
+  (the =p_rgh= solver tolerance).
 
 ** Regression tests
 
@@ -267,7 +273,15 @@ differences of U, p and phi:
   (pitzDaily: 27, 42, 65 on 1, 2, 4 ranks). Other coupled interfaces
   (cyclic, AMI, ...) fall back to the CPU =PCG=/=PBiCGStab= solvers (DIC/DILU
   preconditioning unless =preconditioner= is specified), with a warning.
-  gpuIcoFoam, gpuSolidificationFoam and gpuCastingFoam are serial.
+- The filling flow operators (=gpuVoFSystem=: interface, MULES, momentum
+  matrix, pressure corrector, Courant numbers) handle processor patches
+  (=VoFSystem::setCoupled=): the processor faces hold the neighbour cell
+  values as in OpenFOAM, refreshed by host-staged exchanges, one per field
+  component (e.g. 9 for grad(U), 7 per pressure corrector, 1 per MULES
+  limiter iteration), besides those of the linear solvers. The energy and
+  solid systems
+  (=gpuSolidificationSystem=) do not yet, so gpuIcoFoam, gpuSolidificationFoam
+  and gpuCastingFoam are serial.
 - Jacobi and Chebyshev preconditioning need many more iterations than DIC or
   GAMG for pressure; with them the GPU is faster only for large meshes (order
   10^5 cells or more). =GPUPBiCGStab= supports only Jacobi.

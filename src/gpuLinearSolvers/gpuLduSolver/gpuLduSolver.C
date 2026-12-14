@@ -89,6 +89,14 @@ public:
         }
     }
 
+    virtual void max(double* values, const int n) const
+    {
+        for (int i = 0; i < n; i++)
+        {
+            reduce(values[i], maxOp<scalar>(), Pstream::msgType(), comm_);
+        }
+    }
+
     virtual void exchange(const double* send, double* receive) const
     {
         const Pstream::commsTypes commsType =

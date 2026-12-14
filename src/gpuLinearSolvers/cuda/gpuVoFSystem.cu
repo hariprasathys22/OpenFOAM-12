@@ -231,6 +231,31 @@ __device__ inline double linearFace
 
 constexpr int bcFixedValue = static_cast<int>(VoFBc::fixedValue);
 constexpr int bcMixed = static_cast<int>(VoFBc::mixed);
+constexpr int bcCoupled = static_cast<int>(VoFBc::coupled);
+
+
+//- Processor (coupled) boundary faces: flag (1 for coupled faces), patch
+//  weights and patch delta vectors of the boundary faces. The boundary
+//  values of the coupled faces are the neighbour cell values.
+struct CoupledView
+{
+    const int* flag;
+    const double* w;
+    const double* delta;
+};
+
+
+//- Interpolate across a coupled face: w*vP + (1 - w)*vN
+//  (surfaceInterpolationScheme::interpolate on coupled patches)
+__device__ inline double coupledFace
+(
+    const double w,
+    const double vP,
+    const double vN
+)
+{
+    return w*vP + (1.0 - w)*vN;
+}
 
 
 //- Boundary condition of the boundary faces of a scalar field
@@ -287,6 +312,7 @@ __global__ void gaussGradKernel
     const double* __restrict__ V,
     const double* __restrict__ v,
     const double* __restrict__ vb,
+    const CoupledView cp,
     double* __restrict__ gx,
     double* __restrict__ gy,
     double* __restrict__ gz
@@ -300,7 +326,16 @@ __global__ void gaussGradKernel
         {
             const int code = cellFace[k];
             const int f = faceOf(code);
-            const double vf = f < nf ? linearFace(f, own, nei, w, v) : vb[f - nf];
+            double vf;
+            if (f < nf)
+            {
+                vf = linearFace(f, own, nei, w, v);
+            }
+            else
+            {
+                const int b = f - nf;
+                vf = cp.flag[b] ? coupledFace(cp.w[b], v[c], vb[b]) : vb[b];
+            }
 
             const double sx = Sf[3*f]*vf;
             const double sy = Sf[3*f + 1]*vf;
@@ -328,7 +363,8 @@ __global__ void gaussGradKernel
 
 
 //- gaussGrad::correctBoundaryConditions: boundary values of the gradient
-//  g = gc + n*(snGrad - (n & gc)), n = Sf/magSf
+//  g = gc + n*(snGrad - (n & gc)), n = Sf/magSf, on the non-coupled faces
+//  (the coupled faces take the neighbour cell gradient by exchange)
 __global__ void gradBoundaryKernel
 (
     const int nb,
@@ -350,6 +386,8 @@ __global__ void gradBoundaryKernel
 {
     GRID_STRIDE(b, nb)
     {
+        if (bc.type[b] == bcCoupled) continue;
+
         const int f = nf + b;
         const int c = bCells[b];
 
@@ -385,6 +423,8 @@ __global__ void nHatfKernel
     const double* __restrict__ gbx,
     const double* __restrict__ gby,
     const double* __restrict__ gbz,
+    const int* __restrict__ bCells,
+    const CoupledView cp,
     const double deltaN,
     double* __restrict__ nHatf
 )
@@ -401,9 +441,22 @@ __global__ void nHatfKernel
         }
         else
         {
-            x = gbx[f - nf];
-            y = gby[f - nf];
-            z = gbz[f - nf];
+            const int b = f - nf;
+
+            if (cp.flag[b])
+            {
+                const int c = bCells[b];
+                const double wb = cp.w[b];
+                x = coupledFace(wb, gx[c], gbx[b]);
+                y = coupledFace(wb, gy[c], gby[b]);
+                z = coupledFace(wb, gz[c], gbz[b]);
+            }
+            else
+            {
+                x = gbx[b];
+                y = gby[b];
+                z = gbz[b];
+            }
         }
 
         const double d = ::sqrt(x*x + y*y + z*z) + deltaN;
@@ -448,7 +501,8 @@ __global__ void curvatureKernel
 
 
 //- surfaceTensionForce = interpolate(sigma*K)*snGrad(alpha). The boundary
-//  values of K are those of the adjacent cells (extrapolated div).
+//  values of K are those of the adjacent cells (extrapolated div), on the
+//  coupled faces those of the neighbour cells (Kb).
 __global__ void surfaceTensionForceKernel
 (
     const int nAll,
@@ -460,9 +514,11 @@ __global__ void surfaceTensionForceKernel
     const double* __restrict__ nonOrthDC,
     const double* __restrict__ bDC,
     const double* __restrict__ K,
+    const double* __restrict__ Kb,
     const double* __restrict__ alpha,
     const double* __restrict__ alphab,
     const BcView bc,
+    const CoupledView cp,
     const double sigma,
     double* __restrict__ stf
 )
@@ -484,8 +540,20 @@ __global__ void surfaceTensionForceKernel
             const int b = f - nf;
             const int c = bCells[b];
 
-            stf[f] =
-                (sigma*K[c])*patchSnGrad(bc, b, bDC[b], alphab[b], alpha[c]);
+            if (cp.flag[b])
+            {
+                // processorFvPatchField::snGrad with the snGrad scheme
+                // deltaCoeffs
+                const double sKf =
+                    coupledFace(cp.w[b], sigma*K[c], sigma*Kb[b]);
+                stf[f] = sKf*(nonOrthDC[f]*(alphab[b] - alpha[c]));
+            }
+            else
+            {
+                stf[f] =
+                    (sigma*K[c])
+                   *patchSnGrad(bc, b, bDC[b], alphab[b], alpha[c]);
+            }
         }
     }
 }
@@ -511,6 +579,11 @@ __global__ void alphaFluxKernel
     const double* __restrict__ gx,
     const double* __restrict__ gy,
     const double* __restrict__ gz,
+    const double* __restrict__ gbx,
+    const double* __restrict__ gby,
+    const double* __restrict__ gbz,
+    const int* __restrict__ bCells,
+    const CoupledView cp,
     const double cAlpha,
     double* __restrict__ alphaPhi
 )
@@ -519,7 +592,49 @@ __global__ void alphaFluxKernel
     {
         double af;
 
-        if (f < nf)
+        if (f >= nf && cp.flag[f - nf])
+        {
+            // Coupled face (LimitedScheme::calcLimiter coupled branch with
+            // the patch delta, compression kept on coupled faces)
+            const int b = f - nf;
+            const int c = bCells[b];
+            const double flux = phi[f];
+            const double aP = alpha[c];
+            const double aN = alphab[b];
+            const double wb = cp.w[b];
+
+            const double dx = cp.delta[3*b];
+            const double dy = cp.delta[3*b + 1];
+            const double dz = cp.delta[3*b + 2];
+
+            const double gradf = aN - aP;
+            const double gradcf =
+                flux > 0
+              ? dx*gx[c] + dy*gy[c] + dz*gz[c]
+              : dx*gbx[b] + dy*gby[b] + dz*gbz[b];
+
+            double r;
+            if (fabs(gradcf) >= 1000*fabs(gradf))
+            {
+                r = 2*1000*signOf(gradcf)*signOf(gradf) - 1;
+            }
+            else
+            {
+                r = 2*(gradcf/gradf) - 1;
+            }
+
+            const double lim = (r + fabs(r))/(1 + fabs(r));
+
+            const double wl = lim*wb + (1.0 - lim)*pos0Of(flux);
+            const double avl = coupledFace(wl, aP, aN);
+
+            const double vff = coupledFace(wb, aP, aN);
+            const double vfc =
+                ((((cAlpha*signOf(flux))*vff)*(1 - vff))*nHatf[f])/magSf[f];
+
+            af = avl + vfc;
+        }
+        else if (f < nf)
         {
             const int o = own[f];
             const int nb = nei[f];
@@ -619,7 +734,11 @@ __global__ void evaluateKernel
         const int t = bc.type[b];
         const double vi = v[bCells[b]];
 
-        if (t == bcFixedValue)
+        if (t == bcCoupled)
+        {
+            // Neighbour value, set by exchange
+        }
+        else if (t == bcFixedValue)
         {
             vb[b] = fixedValues[b];
         }
@@ -677,7 +796,14 @@ __global__ void upwindBoundaryKernel
 
         double vic, vbc;
 
-        if (t == bcFixedValue)
+        if (t == bcCoupled)
+        {
+            // coupledFvPatchField::value*Coeffs with the upwind weights
+            const double wu = pos0Of(pf);
+            vic = 1.0*wu;
+            vbc = 1.0*(1.0 - wu);
+        }
+        else if (t == bcFixedValue)
         {
             vic = 0;
             vbc = vb[b];
@@ -715,11 +841,15 @@ __global__ void upwindCellKernel
     const double* __restrict__ bcoeff,
     const double* __restrict__ V,
     const double* __restrict__ alpha0,
+    const int* __restrict__ cpl,
     const double rDeltaT,
     double* __restrict__ diag,
     double* __restrict__ source
 )
 {
+    // The boundaryCoeffs of coupled faces are the interface coefficients of
+    // the solver, not sources (fvMatrix::addBoundarySource without couples)
+
     GRID_STRIDE(c, n)
     {
         // lduMatrix::negSumDiag of the convection matrix
@@ -750,7 +880,7 @@ __global__ void upwindCellKernel
         {
             const int b = cellFace[k] - nf;
             d += ic[b];
-            s += bcoeff[b];
+            if (!cpl[b]) s += bcoeff[b];
         }
 
         diag[c] = d;
@@ -760,7 +890,8 @@ __global__ void upwindCellKernel
 
 
 //- fvMatrix::flux of the upwind matrix: faceH on the internal faces,
-//  internalCoeffs*psi - boundaryCoeffs on the boundary faces
+//  internalCoeffs*psi - boundaryCoeffs on the boundary faces, times the
+//  neighbour value psib on the coupled faces
 __global__ void matrixFluxKernel
 (
     const int nAll,
@@ -773,6 +904,8 @@ __global__ void matrixFluxKernel
     const double* __restrict__ ic,
     const double* __restrict__ bcoeff,
     const double* __restrict__ psi,
+    const double* __restrict__ psib,
+    const int* __restrict__ cpl,
     double* __restrict__ flux
 )
 {
@@ -785,7 +918,10 @@ __global__ void matrixFluxKernel
         else
         {
             const int b = f - nf;
-            flux[f] = ic[b]*psi[bCells[b]] - bcoeff[b];
+            flux[f] =
+                cpl[b]
+              ? ic[b]*psi[bCells[b]] - bcoeff[b]*psib[b]
+              : ic[b]*psi[bCells[b]] - bcoeff[b];
         }
     }
 }
@@ -979,6 +1115,7 @@ __global__ void limiterFaceKernel
     const double* __restrict__ phiCorr,
     const double* __restrict__ lambdam,
     const double* __restrict__ lambdap,
+    const int* __restrict__ cpl,
     const double smallSqr,
     double* __restrict__ lambda
 )
@@ -1000,11 +1137,81 @@ __global__ void limiterFaceKernel
                     fmin(lambda[f], fmin(lambdam[own[f]], lambdap[nei[f]]));
             }
         }
-        else if ((phi[f] + pc) > smallSqr)
+        else if (cpl[f - nf] || (phi[f] + pc) > smallSqr)
         {
             const int c = bCells[f - nf];
             lambda[f] = fmin(lambda[f], pc > 0 ? lambdap[c] : lambdam[c]);
         }
+    }
+}
+
+
+//- MULES::limiterCorr: minimum of the limiter across the coupled faces,
+//  nbr the limiter of the same faces on the neighbour process
+__global__ void coupledMinKernel
+(
+    const int nc,
+    const int nf,
+    const int* __restrict__ coupledFaces,
+    const double* __restrict__ nbr,
+    double* __restrict__ lambda
+)
+{
+    GRID_STRIDE(k, nc)
+    {
+        const int f = nf + coupledFaces[k];
+        lambda[f] = fmin(lambda[f], nbr[k]);
+    }
+}
+
+
+//- Gather the values of the cells of the coupled faces (send buffer)
+__global__ void gatherCellsKernel
+(
+    const int nc,
+    const int* __restrict__ coupledFaces,
+    const int* __restrict__ bCells,
+    const double* __restrict__ v,
+    double* __restrict__ buf
+)
+{
+    GRID_STRIDE(k, nc)
+    {
+        buf[k] = v[bCells[coupledFaces[k]]];
+    }
+}
+
+
+//- Gather the values of the coupled boundary faces of a face or boundary
+//  field (offset nf for a field of all faces, 0 for boundary values)
+__global__ void gatherFacesKernel
+(
+    const int nc,
+    const int offset,
+    const int* __restrict__ coupledFaces,
+    const double* __restrict__ v,
+    double* __restrict__ buf
+)
+{
+    GRID_STRIDE(k, nc)
+    {
+        buf[k] = v[offset + coupledFaces[k]];
+    }
+}
+
+
+//- Scatter the received neighbour values to the coupled boundary faces
+__global__ void scatterFacesKernel
+(
+    const int nc,
+    const int* __restrict__ coupledFaces,
+    const double* __restrict__ buf,
+    double* __restrict__ vb
+)
+{
+    GRID_STRIDE(k, nc)
+    {
+        vb[coupledFaces[k]] = buf[k];
     }
 }
 
@@ -1355,6 +1562,8 @@ __global__ void momentumExplicitKernel
     const TensorView G,
     const TensorView Td,
     const TensorView Tdb,
+    const TensorView Gb,
+    const CoupledView cp,
     double* __restrict__ Sdivx,
     double* __restrict__ Sdivy,
     double* __restrict__ Sdivz,
@@ -1412,6 +1621,46 @@ __global__ void momentumExplicitKernel
                         sd[j] -= flux;
                         sc[j] -= tf;
                     }
+                }
+            }
+            else if (cp.flag[f - nf])
+            {
+                // Coupled face: linearUpwind::correction with the neighbour
+                // gradient (Gb) and the patch delta for faceFlux <= 0, and
+                // the coupled interpolate of devTauCorr (Tdb: neighbour)
+                const int b = f - nf;
+                const double F = rhoPhi[f];
+                const double wb = cp.w[b];
+
+                double dx, dy, dz;
+                if (F > 0)
+                {
+                    dx = Cf[3*f] - C[3*c];
+                    dy = Cf[3*f + 1] - C[3*c + 1];
+                    dz = Cf[3*f + 2] - C[3*c + 2];
+                }
+                else
+                {
+                    dx = (Cf[3*f] - cp.delta[3*b]) - C[3*c];
+                    dy = (Cf[3*f + 1] - cp.delta[3*b + 1]) - C[3*c + 1];
+                    dz = (Cf[3*f + 2] - cp.delta[3*b + 2]) - C[3*c + 2];
+                }
+
+                for (int j = 0; j < 3; j++)
+                {
+                    const double corr =
+                        F > 0
+                      ? dx*G.c[j][c] + dy*G.c[3 + j][c] + dz*G.c[6 + j][c]
+                      : dx*Gb.c[j][b] + dy*Gb.c[3 + j][b] + dz*Gb.c[6 + j][b];
+
+                    const double tx = coupledFace(wb, Td.c[j][c], Tdb.c[j][b]);
+                    const double ty =
+                        coupledFace(wb, Td.c[3 + j][c], Tdb.c[3 + j][b]);
+                    const double tz =
+                        coupledFace(wb, Td.c[6 + j][c], Tdb.c[6 + j][b]);
+
+                    sd[j] += F*corr;
+                    sc[j] += sx*tx + sy*ty + sz*tz;
                 }
             }
             else
@@ -1490,6 +1739,10 @@ __global__ void momentumBoundaryKernel
     const double* __restrict__ Ubx,
     const double* __restrict__ Uby,
     const double* __restrict__ Ubz,
+    const int* __restrict__ bCells,
+    const double* __restrict__ gamma,
+    const double* __restrict__ nonOrthDC,
+    const CoupledView cp,
     double* __restrict__ icx,
     double* __restrict__ icy,
     double* __restrict__ icz,
@@ -1501,9 +1754,16 @@ __global__ void momentumBoundaryKernel
     GRID_STRIDE(b, nb)
     {
         const double F = rhoPhi[nf + b];
-        const double dc = bDC[b];
-        const double pGamma = gammab[b]*magSf[nf + b];
+        const bool coupled = cp.flag[b];
+
+        // Coupled faces: interpolated gamma and the laplacian deltaCoeffs
+        const double dc = coupled ? nonOrthDC[nf + b] : bDC[b];
+        const double pGamma =
+            coupled
+          ? coupledFace(cp.w[b], gamma[bCells[b]], gammab[b])*magSf[nf + b]
+          : gammab[b]*magSf[nf + b];
         const bool fixed = type[b] == bcFixedValue;
+        const double wu = pos0Of(F);
 
         const double vb[3] = {Ubx[b], Uby[b], Ubz[b]};
         double ic[3], bc[3];
@@ -1512,7 +1772,15 @@ __global__ void momentumBoundaryKernel
         {
             double icDiv, bcDiv, icLap, bcLap;
 
-            if (fixed)
+            if (coupled)
+            {
+                // coupledFvPatchField value and gradient coefficients
+                icDiv = F*(1.0*wu);
+                bcDiv = (-F)*(1.0*(1.0 - wu));
+                icLap = pGamma*(-dc);
+                bcLap = (-pGamma)*dc;
+            }
+            else if (fixed)
             {
                 icDiv = F*0.0;
                 bcDiv = (-F)*vb[k];
@@ -1558,6 +1826,7 @@ __global__ void momentumCellKernel
     const TensorView U3,
     const TensorView ib,
     const TensorView S3,
+    const int* __restrict__ cpl,
     const double rDeltaT,
     const double relax,
     double* __restrict__ diag,
@@ -1565,6 +1834,10 @@ __global__ void momentumCellKernel
     TensorView out
 )
 {
+    // fvMatrix::relax on coupled faces: the x internalCoeff is added to the
+    // diagonal and |x boundaryCoeff| to the off-diagonal sum, and the
+    // internalCoeff removed again after relaxation
+
     // U3:  U (c[0..2]) and U0 (c[3..5]) of the cells
     // ib:  internalCoeffs (c[0..2]) and boundaryCoeffs (c[3..5])
     // S3:  Sdiv (c[0..2]) and Sdivc (c[3..5])
@@ -1614,12 +1887,21 @@ __global__ void momentumCellKernel
             for (int k = kb; k < kEnd; k++)
             {
                 const int b = cellFace[k] - nf;
-                const double m = fmax
-                (
-                    fmax(fabs(ib.c[0][b]), fabs(ib.c[1][b])),
-                    fabs(ib.c[2][b])
-                );
-                D += m;
+
+                if (cpl[b])
+                {
+                    D += ib.c[0][b];
+                    sumOff += fabs(ib.c[3][b]);
+                }
+                else
+                {
+                    const double m = fmax
+                    (
+                        fmax(fabs(ib.c[0][b]), fabs(ib.c[1][b])),
+                        fabs(ib.c[2][b])
+                    );
+                    D += m;
+                }
             }
 
             D = fmax(fabs(D), sumOff);
@@ -1628,7 +1910,15 @@ __global__ void momentumCellKernel
             for (int k = kb; k < kEnd; k++)
             {
                 const int b = cellFace[k] - nf;
-                D -= fmin(fmin(ib.c[0][b], ib.c[1][b]), ib.c[2][b]);
+
+                if (cpl[b])
+                {
+                    D -= ib.c[0][b];
+                }
+                else
+                {
+                    D -= fmin(fmin(ib.c[0][b], ib.c[1][b]), ib.c[2][b]);
+                }
             }
 
             for (int j = 0; j < 3; j++)
@@ -1671,11 +1961,14 @@ __global__ void momentumHKernel
     const TensorView U3,
     const TensorView ib,
     const TensorView S3,
+    const int* __restrict__ cpl,
     TensorView H3
 )
 {
-    // U3: U (c[0..2]), ib: internalCoeffs (c[0..2]) and boundaryCoeffs
-    // (c[3..5]), S3: source (c[0..2]), H3: H (c[0..2])
+    // U3: U (c[0..2]) and boundary values (c[3..5]), ib: internalCoeffs
+    // (c[0..2]) and boundaryCoeffs (c[3..5]), S3: source (c[0..2]),
+    // H3: H (c[0..2]). The coupled faces add boundaryCoeffs times the
+    // neighbour value (fvMatrix::addBoundarySource with couples).
 
     GRID_STRIDE(c, n)
     {
@@ -1718,7 +2011,8 @@ __global__ void momentumHKernel
 
             for (int k = kb; k < kEnd; k++)
             {
-                H += ib.c[3 + j][cellFace[k] - nf];
+                const int b = cellFace[k] - nf;
+                H += cpl[b] ? ib.c[3 + j][b]*U3.c[3 + j][b] : ib.c[3 + j][b];
             }
 
             H3.c[j][c] = H/V[c];
@@ -1732,6 +2026,8 @@ __global__ void momentumHKernel
 constexpr int pbcFixedFlux = static_cast<int>(VoFPressureBc::fixedFluxPressure);
 constexpr int pbcPrghTotal = static_cast<int>(VoFPressureBc::prghTotalPressure);
 constexpr int pbcFixedValue = static_cast<int>(VoFPressureBc::fixedValue);
+constexpr int pbcCoupled = static_cast<int>(VoFPressureBc::coupled);
+constexpr int pbcZeroGradient = static_cast<int>(VoFPressureBc::zeroGradient);
 
 
 //- rAU = 1/A of the cells and of the boundary faces (A extrapolated), its
@@ -1763,15 +2059,26 @@ __global__ void rAUfKernel
     const double* __restrict__ w,
     const double* __restrict__ A,
     const double* __restrict__ rAU,
+    const double* __restrict__ rAUb,
+    const CoupledView cp,
     double* __restrict__ rAUf
 )
 {
     GRID_STRIDE(f, nAll)
     {
-        rAUf[f] =
-            f < nf
-          ? linearFace(f, own, nei, w, rAU)
-          : 1.0/A[bCells[f - nf]];
+        if (f < nf)
+        {
+            rAUf[f] = linearFace(f, own, nei, w, rAU);
+        }
+        else
+        {
+            const int b = f - nf;
+            const int c = bCells[b];
+            rAUf[f] =
+                cp.flag[b]
+              ? coupledFace(cp.w[b], rAU[c], rAUb[b])
+              : 1.0/A[c];
+        }
     }
 }
 
@@ -1805,6 +2112,9 @@ __global__ void HbyAKernel
         {
             const int b = i - n;
             const int c = bCells[b];
+
+            // Coupled faces: the neighbour HbyA, set by exchange
+            if (UType[b] == bcCoupled) continue;
 
             for (int j = 0; j < 3; j++)
             {
@@ -1841,6 +2151,8 @@ __global__ void phiHbyAKernel
     const double* __restrict__ stf,
     const double* __restrict__ ghf,
     const double* __restrict__ rAUf,
+    const double* __restrict__ rAUb,
+    const CoupledView cp,
     const double rDeltaT,
     const double small,
     double* __restrict__ phig,
@@ -1848,7 +2160,7 @@ __global__ void phiHbyAKernel
 )
 {
     // HbyA3: HbyA of the cells (c[0..2]) and boundary faces (c[3..5])
-    // U03: U0 of the cells (c[0..2])
+    // U03: U0 of the cells (c[0..2]) and boundary faces (c[3..5])
 
     GRID_STRIDE(f, nAll)
     {
@@ -1881,6 +2193,33 @@ __global__ void phiHbyAKernel
 
             ph = fluxH + rrf*ddtCorr;
             snRho = nonOrthDC[f]*(rho[ne] - rho[o]);
+        }
+        else if (cp.flag[f - nf])
+        {
+            // Coupled face: the neighbour values are the boundary values,
+            // rho*rAU of the neighbour = rhob*rAUb, ddtCouplingCoeff kept
+            const int b = f - nf;
+            const int c = bCells[b];
+            const double wb = cp.w[b];
+
+            double h[3], u0[3];
+            for (int j = 0; j < 3; j++)
+            {
+                h[j] = coupledFace(wb, HbyA3.c[j][c], HbyA3.c[3 + j][b]);
+                u0[j] = coupledFace(wb, U03.c[j][c], U03.c[3 + j][b]);
+            }
+
+            const double fluxH = sx*h[0] + sy*h[1] + sz*h[2];
+
+            const double phiCorr = phi0[f] - (sx*u0[0] + sy*u0[1] + sz*u0[2]);
+            const double coeff =
+                1 - fmin(fabs(phiCorr)/(fabs(phi0[f]) + small), 1.0);
+            const double ddtCorr = (coeff*rDeltaT)*phiCorr;
+
+            const double rrf = coupledFace(wb, rhorAU[c], rhob[b]*rAUb[b]);
+
+            ph = fluxH + rrf*ddtCorr;
+            snRho = nonOrthDC[f]*(rhob[b] - rho[c]);
         }
         else
         {
@@ -1977,6 +2316,7 @@ __global__ void pressureBoundaryKernel
     const double* __restrict__ rAUf,
     const double* __restrict__ grad,
     const double* __restrict__ pb,
+    const double* __restrict__ nonOrthDC,
     double* __restrict__ ic,
     double* __restrict__ bc
 )
@@ -1989,7 +2329,15 @@ __global__ void pressureBoundaryKernel
 
         double i, k;
 
-        if (t == pbcFixedFlux)
+        if (t == pbcCoupled)
+        {
+            // coupledFvPatchField gradient coefficients with the laplacian
+            // deltaCoeffs; bc is the processor interface coefficient
+            const double dc = nonOrthDC[f];
+            i = pGamma*(-dc);
+            k = (-pGamma)*dc;
+        }
+        else if (t == pbcFixedFlux)
         {
             i = pGamma*0.0;
             k = (-pGamma)*grad[b];
@@ -2025,6 +2373,7 @@ __global__ void pressureCellKernel
     const double* __restrict__ phiHbyA,
     const double* __restrict__ ic,
     const double* __restrict__ bc,
+    const int* __restrict__ cpl,
     double* __restrict__ diag,
     double* __restrict__ source
 )
@@ -2068,7 +2417,7 @@ __global__ void pressureCellKernel
         {
             const int b = cellFace[k] - nf;
             d += ic[b];
-            src += bc[b];
+            if (!cpl[b]) src += bc[b];
         }
 
         diag[c] = d;
@@ -2098,7 +2447,7 @@ __global__ void pressureEvaluateKernel
         {
             pb[b] = pc + grad[b]/bDC[b];
         }
-        else if (t != pbcPrghTotal && t != pbcFixedValue)
+        else if (t == pbcZeroGradient)
         {
             pb[b] = pc;
         }
@@ -2121,6 +2470,8 @@ __global__ void pressureFluxKernel
     const double* __restrict__ phiHbyA,
     const double* __restrict__ phig,
     const double* __restrict__ rAUf,
+    const double* __restrict__ pb,
+    const int* __restrict__ cpl,
     double* __restrict__ phi,
     double* __restrict__ ssf
 )
@@ -2136,7 +2487,10 @@ __global__ void pressureFluxKernel
         else
         {
             const int b = f - nf;
-            flux = ic[b]*p[bCells[b]] - bc[b];
+            flux =
+                cpl[b]
+              ? ic[b]*p[bCells[b]] - bc[b]*pb[b]
+              : ic[b]*p[bCells[b]] - bc[b];
         }
 
         phi[f] = phiHbyA[f] + flux;
@@ -2199,7 +2553,8 @@ __global__ void UEvaluateKernel
 
     GRID_STRIDE(b, nb)
     {
-        if (type[b] != bcFixedValue)
+        // Coupled faces: neighbour values, set by exchange
+        if (type[b] != bcFixedValue && type[b] != bcCoupled)
         {
             const int c = bCells[b];
             for (int j = 0; j < 3; j++)
@@ -2238,9 +2593,13 @@ __global__ void flowRateSumKernel
     const double* __restrict__ rhob,
     const double* __restrict__ magSf,
     const double flowRate,
+    const bool divide,
     double* __restrict__ avgU
 )
 {
+    // divide false: the local sum only (summed over the processes and
+    // divided on the host)
+
     if (blockIdx.x == 0 && threadIdx.x == 0)
     {
         double s = 0;
@@ -2248,7 +2607,7 @@ __global__ void flowRateSumKernel
         {
             s += rhob[b]*magSf[nf + b];
         }
-        *avgU = flowRate/s;
+        *avgU = divide ? flowRate/s : s;
     }
 }
 
@@ -2418,6 +2777,121 @@ struct VoFSystem::Impl
     DevVector HbyA, HbyAb;
     LduSystem pEqn;
 
+    // Processor (coupled) faces
+    const Communicator* comm = nullptr;
+    int nc = 0;
+    std::vector<int> coupledHost;
+    DevArray<int> coupledFaces, cplFlag;
+    DevArray<double> bW, bDelta;
+    DevArray<double> sendBuf, recvBuf, ifCoeffs;
+    std::vector<double> sendHost, recvHost;
+
+    // Neighbour values of the coupled faces
+    DevArray<double> Kb, rAUb;
+    DevVector U0b;
+
+    CoupledView coupled() const
+    {
+        return CoupledView{cplFlag.get(), bW.get(), bDelta.get()};
+    }
+
+    //- Is boundary face b coupled
+    bool cplFlagHost(const int b) const
+    {
+        return std::binary_search(coupledHost.begin(), coupledHost.end(), b);
+    }
+
+    //- Set the boundary condition type of the coupled faces
+    void applyCoupledTypes(std::vector<int>& types, const int t) const
+    {
+        for (const int b : coupledHost) types[b] = t;
+    }
+
+    void applyCoupledTypes(DevArray<int>& types, const int t) const
+    {
+        if (coupledHost.empty()) return;
+        std::vector<int> h(nb);
+        types.download(h.data());
+        applyCoupledTypes(h, t);
+        types.upload(h);
+    }
+
+    //- Host to host exchange of the gathered send buffer
+    void exchangeBuffers()
+    {
+        if (nc)
+        {
+            GPU_CHECK
+            (
+                cudaMemcpy
+                (
+                    sendHost.data(), sendBuf.get(), nc*sizeof(double),
+                    cudaMemcpyDeviceToHost
+                )
+            );
+        }
+
+        comm->exchange(sendHost.data(), recvHost.data());
+
+        if (nc)
+        {
+            GPU_CHECK
+            (
+                cudaMemcpy
+                (
+                    recvBuf.get(), recvHost.data(), nc*sizeof(double),
+                    cudaMemcpyHostToDevice
+                )
+            );
+        }
+    }
+
+    //- Processor patch evaluate: the boundary values vb of the coupled
+    //  faces = the neighbour cell values of v. Collective: no-op in serial.
+    void exchangeCells(const double* v, double* vb)
+    {
+        if (!comm) return;
+
+        if (nc)
+        {
+            gatherCellsKernel<<<grid(nc), blockSize>>>
+            (
+                nc, coupledFaces.get(), bCells.get(), v, sendBuf.get()
+            );
+            GPU_CHECK_LAUNCH();
+        }
+
+        exchangeBuffers();
+
+        if (nc)
+        {
+            scatterFacesKernel<<<grid(nc), blockSize>>>
+            (
+                nc, coupledFaces.get(), recvBuf.get(), vb
+            );
+            GPU_CHECK_LAUNCH();
+        }
+    }
+
+    void exchangeCells(const DevVector& v, DevVector& vb)
+    {
+        for (int j = 0; j < 3; j++) exchangeCells(v[j], vb[j]);
+    }
+
+    //- Gather the values of the coupled faces of a boundary field (nb)
+    //  into ifCoeffs (the interface coefficients of a matrix)
+    void gatherInterfaceCoeffs(const double* vb)
+    {
+        if (nc)
+        {
+            gatherFacesKernel<<<grid(nc), blockSize>>>
+            (
+                nc, 0, coupledFaces.get(), vb, ifCoeffs.get()
+            );
+            GPU_CHECK_LAUNCH();
+        }
+    }
+
     //- U.correctBoundaryConditions()
     void evaluateU()
     {
@@ -2433,6 +2907,8 @@ struct VoFSystem::Impl
             nb, UBcType.get(), bCells.get(), t
         );
         GPU_CHECK_LAUNCH();
+
+        exchangeCells(U, Ub);
     }
 
     //- H() of the momentum matrix for the current U
@@ -2441,8 +2917,8 @@ struct VoFSystem::Impl
         momentumHKernel<<<grid(n), blockSize>>>
         (
             n, nf, cellFacePtr.get(), cellFace.get(), own.get(), nei.get(),
-            V.get(), mUpper.get(), mLower.get(), view(U, U), view(mIc, mBc),
-            view(mSource, mSource), view(H, H)
+            V.get(), mUpper.get(), mLower.get(), view(U, Ub), view(mIc, mBc),
+            view(mSource, mSource), cplFlag.get(), view(H, H)
         );
         GPU_CHECK_LAUNCH();
     }
@@ -2486,6 +2962,8 @@ struct VoFSystem::Impl
             alpha.get(), alphab.get()
         );
         GPU_CHECK_LAUNCH();
+
+        exchangeCells(alpha.get(), alphab.get());
     }
 
     //- alpha2 = 1 - alpha1, alphaPhi2 = phi - alphaPhi1
@@ -2533,9 +3011,36 @@ struct VoFSystem::Impl
             limiterFaceKernel<<<grid(nAll), blockSize>>>
             (
                 nAll, nf, own.get(), nei.get(), bCells.get(), alphaPhi.get(),
-                corr.get(), lambdam.get(), lambdap.get(), smallSqr,
-                lambda.get()
+                corr.get(), lambdam.get(), lambdap.get(), cplFlag.get(),
+                smallSqr, lambda.get()
             );
+            GPU_CHECK_LAUNCH();
+
+            // Minimum of the limiter across the processor faces
+            if (comm)
+            {
+                if (nc)
+                {
+                    gatherFacesKernel<<<grid(nc), blockSize>>>
+                    (
+                        nc, nf, coupledFaces.get(), lambda.get(),
+                        sendBuf.get()
+                    );
+                    GPU_CHECK_LAUNCH();
+                }
+
+                exchangeBuffers();
+
+                if (nc)
+                {
+                    coupledMinKernel<<<grid(nc), blockSize>>>
+                    (
+                        nc, nf, coupledFaces.get(), recvBuf.get(),
+                        lambda.get()
+                    );
+                    GPU_CHECK_LAUNCH();
+                }
+            }
         }
 
         multiplyKernel<<<grid(nAll), blockSize>>>
@@ -2566,7 +3071,7 @@ struct VoFSystem::Impl
         gaussGradKernel<<<grid(n), blockSize>>>
         (
             n, nf, cellFacePtr.get(), cellFace.get(), own.get(), nei.get(),
-            w.get(), Sf.get(), V.get(), v.get(), vb.get(),
+            w.get(), Sf.get(), V.get(), v.get(), vb.get(), coupled(),
             g[0], g[1], g[2]
         );
 
@@ -2579,6 +3084,9 @@ struct VoFSystem::Impl
             );
         }
         GPU_CHECK_LAUNCH();
+
+        // gGrad.correctBoundaryConditions(): processor patch values
+        exchangeCells(g, gb);
     }
 };
 
@@ -2792,6 +3300,92 @@ VoFSystem::VoFSystem(const VoFMesh& m)
     d.HbyA.resize(d.n);
     d.HbyAb.resize(d.nb);
     d.pEqn.setAddressing(d.n, d.nf, m.owner, m.neighbour);
+
+    // Processor faces: none until setCoupled
+    d.cplFlag.upload(std::vector<int>(d.nb, 0));
+    d.bW.upload(std::vector<double>(d.nb, 1.0));
+    d.bDelta.upload(std::vector<double>(3*std::size_t(d.nb), 0.0));
+    d.Kb.resize(d.nb);
+    d.rAUb.resize(d.nb);
+    d.U0b.resize(d.nb);
+}
+
+
+void VoFSystem::setCoupled
+(
+    const int nCoupled,
+    const int* faces,
+    const double* weights,
+    const double* delta,
+    const Communicator* comm
+)
+{
+    Impl& d = *impl_;
+
+    if (d.comm)
+    {
+        throw std::runtime_error("setCoupled: already set");
+    }
+    if (nCoupled < 0 || (nCoupled && !(faces && weights && delta)))
+    {
+        throw std::runtime_error("setCoupled: invalid arguments");
+    }
+    if (!comm)
+    {
+        if (nCoupled)
+        {
+            throw std::runtime_error
+            (
+                "setCoupled: coupled faces require a communicator"
+            );
+        }
+        return;
+    }
+
+    std::vector<int> flag(d.nb, 0);
+    std::vector<double> w(d.nb, 1.0), dl(3*std::size_t(d.nb), 0.0);
+    std::vector<int> faceCells(nCoupled);
+
+    std::vector<int> bCellsHost(d.nb);
+    d.bCells.download(bCellsHost.data());
+
+    for (int k = 0; k < nCoupled; k++)
+    {
+        const int b = faces[k];
+        if (b < 0 || b >= d.nb || (k && b <= faces[k - 1]))
+        {
+            throw std::runtime_error
+            (
+                "setCoupled: faces out of range or not increasing"
+            );
+        }
+        flag[b] = 1;
+        w[b] = weights[k];
+        for (int j = 0; j < 3; j++) dl[3*b + j] = delta[3*k + j];
+        faceCells[k] = bCellsHost[b];
+    }
+
+    d.comm = comm;
+    d.nc = nCoupled;
+    d.coupledHost.assign(faces, faces + nCoupled);
+    d.coupledFaces.upload(d.coupledHost);
+    d.cplFlag.upload(flag);
+    d.bW.upload(w);
+    d.bDelta.upload(dl);
+    d.sendBuf.resize(nCoupled);
+    d.recvBuf.resize(nCoupled);
+    d.ifCoeffs.resize(nCoupled);
+    d.sendHost.assign(nCoupled, 0.0);
+    d.recvHost.assign(nCoupled, 0.0);
+
+    // Boundary condition types of the coupled faces
+    d.applyCoupledTypes(d.alphaBcType, bcCoupled);
+    d.applyCoupledTypes(d.UBcType, bcCoupled);
+    d.applyCoupledTypes(d.pType, pbcCoupled);
+
+    // Processor interfaces of the alpha and p_rgh equations
+    d.alphaEqn.setInterfaces(nCoupled, faceCells.data(), comm);
+    d.pEqn.setInterfaces(nCoupled, faceCells.data(), comm);
 }
 
 
@@ -2825,11 +3419,24 @@ void VoFSystem::setAlphaBoundary
     Impl& d = *impl_;
 
     std::vector<int> t(d.nb);
-    bool mixed = false;
     for (int b = 0; b < d.nb; b++)
     {
         t[b] = static_cast<int>(types[b]);
-        mixed = mixed || types[b] == VoFBc::mixed;
+    }
+    d.applyCoupledTypes(t, bcCoupled);
+
+    bool mixed = false;
+    for (int b = 0; b < d.nb; b++)
+    {
+        if (t[b] == bcCoupled && !d.cplFlagHost(b))
+        {
+            throw std::runtime_error
+            (
+                "setAlphaBoundary: coupled type on a face not given to"
+                " setCoupled"
+            );
+        }
+        mixed = mixed || t[b] == bcMixed;
     }
 
     if (mixed && !(valueFraction && refValue && refGrad))
@@ -2870,7 +3477,7 @@ void VoFSystem::correctInterface(const double deltaN)
         d.nAll, d.nf, d.own.get(), d.nei.get(), d.w.get(), d.Sf.get(),
         d.gradAlpha[0], d.gradAlpha[1], d.gradAlpha[2],
         d.gradAlphab[0], d.gradAlphab[1], d.gradAlphab[2],
-        deltaN, d.nHatf.get()
+        d.bCells.get(), d.coupled(), deltaN, d.nHatf.get()
     );
 
     curvatureKernel<<<d.grid(d.n), blockSize>>>
@@ -2879,6 +3486,9 @@ void VoFSystem::correctInterface(const double deltaN)
         d.nHatf.get(), d.K.get()
     );
     GPU_CHECK_LAUNCH();
+
+    // K boundary values (processor patches: neighbour K)
+    d.exchangeCells(d.K.get(), d.Kb.get());
 }
 
 
@@ -2889,8 +3499,8 @@ void VoFSystem::surfaceTensionForce(const double sigma)
     surfaceTensionForceKernel<<<d.grid(d.nAll), blockSize>>>
     (
         d.nAll, d.nf, d.own.get(), d.nei.get(), d.bCells.get(), d.w.get(),
-        d.nonOrthDC.get(), d.bDC.get(), d.K.get(), d.alpha.get(),
-        d.alphab.get(), d.alphaBc(), sigma, d.stf.get()
+        d.nonOrthDC.get(), d.bDC.get(), d.K.get(), d.Kb.get(), d.alpha.get(),
+        d.alphab.get(), d.alphaBc(), d.coupled(), sigma, d.stf.get()
     );
     GPU_CHECK_LAUNCH();
 }
@@ -2909,7 +3519,8 @@ void VoFSystem::alphaFlux(const double cAlpha)
         d.nAll, d.nf, d.own.get(), d.nei.get(), d.w.get(), d.C.get(),
         d.magSf.get(), d.phi.get(), d.nHatf.get(), d.alpha.get(),
         d.alphab.get(), d.gradAlpha[0], d.gradAlpha[1], d.gradAlpha[2],
-        cAlpha, d.alphaPhi.get()
+        d.gradAlphab[0], d.gradAlphab[1], d.gradAlphab[2], d.bCells.get(),
+        d.coupled(), cAlpha, d.alphaPhi.get()
     );
     GPU_CHECK_LAUNCH();
 }
@@ -2998,11 +3609,18 @@ Result VoFSystem::alphaPredictor
     (
         n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.upper.get(),
         d.lower.get(), d.ic.get(), d.bcoeff.get(), d.V.get(),
-        d.alpha0.get(), rDeltaT, d.diag.get(), d.source.get()
+        d.alpha0.get(), d.cplFlag.get(), rDeltaT, d.diag.get(),
+        d.source.get()
     );
     GPU_CHECK_LAUNCH();
 
     d.alphaEqn.setCoeffs(d.diag.get(), d.upper.get(), d.lower.get(), true);
+
+    if (d.comm)
+    {
+        d.gatherInterfaceCoeffs(d.bcoeff.get());
+        d.alphaEqn.setInterfaceCoeffs(d.ifCoeffs.get(), true);
+    }
 
     const Result res = d.alphaEqn.solve
     (
@@ -3017,7 +3635,7 @@ Result VoFSystem::alphaPredictor
     (
         nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(), d.upper.get(),
         d.lower.get(), d.ic.get(), d.bcoeff.get(), d.alpha.get(),
-        d.alphaPhi1.get()
+        d.alphab.get(), d.cplFlag.get(), d.alphaPhi1.get()
     );
     GPU_CHECK_LAUNCH();
 
@@ -3280,6 +3898,12 @@ void VoFSystem::courantNumbers
         cudaMemcpy(h, r.get(), 5*sizeof(double), cudaMemcpyDeviceToHost)
     );
 
+    if (d.comm)
+    {
+        d.comm->max(h, 2);
+        d.comm->sum(h + 2, 3);
+    }
+
     CoMax = h[0];
     alphaCoMax = h[1];
     CoMean = h[2]/h[4];
@@ -3299,6 +3923,9 @@ void VoFSystem::setUOld(const double* U0)
 {
     Impl& d = *impl_;
     d.U0.upload(U0, d.n);
+
+    // Old-time values of the processor patches: neighbour U0
+    d.exchangeCells(d.U0, d.U0b);
 }
 
 
@@ -3308,6 +3935,7 @@ void VoFSystem::storeMomentumOld()
     for (int i = 0; i < 3; i++)
     {
         copyDevice(d.U0.c[i], d.U.c[i]);
+        copyDevice(d.U0b.c[i], d.Ub.c[i]);
     }
     copyDevice(d.rho0, d.rho);
     copyDevice(d.phi0, d.phi);
@@ -3321,15 +3949,21 @@ void VoFSystem::setUBoundary(const VoFBc* types)
     std::vector<int> t(d.nb);
     for (int b = 0; b < d.nb; b++)
     {
-        if (types[b] == VoFBc::mixed)
+        if
+        (
+            types[b] == VoFBc::mixed
+         || (types[b] == VoFBc::coupled && !d.cplFlagHost(b))
+        )
         {
             throw std::runtime_error
             (
-                "setUBoundary: only fixedValue and zeroGradient are supported"
+                "setUBoundary: only fixedValue, zeroGradient and the"
+                " processor faces are supported"
             );
         }
         t[b] = static_cast<int>(types[b]);
     }
+    d.applyCoupledTypes(t, bcCoupled);
 
     d.UBcType.upload(t);
 }
@@ -3361,7 +3995,7 @@ void VoFSystem::momentumMatrix
         (
             n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.own.get(),
             d.nei.get(), d.w.get(), d.Sf.get(), d.V.get(), d.U[j], d.Ub[j],
-            d.G[j].get(), d.G[3 + j].get(), d.G[6 + j].get()
+            d.coupled(), d.G[j].get(), d.G[3 + j].get(), d.G[6 + j].get()
         );
 
         if (nb)
@@ -3374,6 +4008,12 @@ void VoFSystem::momentumMatrix
                 d.Gb[j].get(), d.Gb[3 + j].get(), d.Gb[6 + j].get()
             );
         }
+    }
+
+    // grad(U) of the processor patches: neighbour cell gradient
+    for (int i = 0; i < 9; i++)
+    {
+        d.exchangeCells(d.G[i].get(), d.Gb[i].get());
     }
 
     devTauCorrKernel<<<d.grid(n), blockSize>>>
@@ -3390,7 +4030,8 @@ void VoFSystem::momentumMatrix
         n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.own.get(),
         d.nei.get(), d.w.get(), d.Sf.get(), d.Cf.get(), d.C.get(),
         d.V.get(), d.rhoPhiF.get(), Impl::view(d.G), Impl::view(d.Td),
-        Impl::view(d.Tdb), d.Sdiv[0], d.Sdiv[1], d.Sdiv[2],
+        Impl::view(d.Tdb), Impl::view(d.Gb), d.coupled(),
+        d.Sdiv[0], d.Sdiv[1], d.Sdiv[2],
         d.Sdivc[0], d.Sdivc[1], d.Sdivc[2]
     );
 
@@ -3408,6 +4049,7 @@ void VoFSystem::momentumMatrix
         (
             nb, nf, d.UBcType.get(), d.magSf.get(), d.bDC.get(),
             d.rhoPhiF.get(), d.gammab.get(), d.Ub[0], d.Ub[1], d.Ub[2],
+            d.bCells.get(), d.gamma.get(), d.nonOrthDC.get(), d.coupled(),
             d.mIc[0], d.mIc[1], d.mIc[2], d.mBc[0], d.mBc[1], d.mBc[2]
         );
     }
@@ -3419,7 +4061,8 @@ void VoFSystem::momentumMatrix
         d.divUpper.get(), d.divLower.get(), d.lapUpper.get(),
         d.mUpper.get(), d.mLower.get(),
         Impl::view(d.U, d.U0), Impl::view(d.mIc, d.mBc),
-        Impl::view(d.Sdiv, d.Sdivc), 1.0/deltaT, relaxationFactor,
+        Impl::view(d.Sdiv, d.Sdivc), d.cplFlag.get(), 1.0/deltaT,
+        relaxationFactor,
         d.mDiag.get(), d.A.get(), Impl::view(d.mSource, d.H)
     );
     GPU_CHECK_LAUNCH();
@@ -3442,11 +4085,32 @@ void VoFSystem::updateFlowRateInlet
         throw std::runtime_error("updateFlowRateInlet: faces out of range");
     }
 
+    // gSum(rho*magSf): local sum, then the sum over the processes
     flowRateSumKernel<<<1, 1>>>
     (
-        start, size, d.nf, d.rhob.get(), d.magSf.get(), flowRate,
+        start, size, d.nf, d.rhob.get(), d.magSf.get(), flowRate, !d.comm,
         d.avgU.get()
     );
+    GPU_CHECK_LAUNCH();
+
+    if (d.comm)
+    {
+        double s = 0;
+        GPU_CHECK
+        (
+            cudaMemcpy(&s, d.avgU.get(), sizeof(double), cudaMemcpyDeviceToHost)
+        );
+        d.comm->sum(&s, 1);
+        const double avgU = flowRate/s;
+        GPU_CHECK
+        (
+            cudaMemcpy
+            (
+                d.avgU.get(), &avgU, sizeof(double), cudaMemcpyHostToDevice
+            )
+        );
+    }
+
     flowRateValueKernel<<<d.grid(size), blockSize>>>
     (
         start, size, d.nf, d.SfHat.get(), d.avgU.get(),
@@ -3487,16 +4151,31 @@ void VoFSystem::setPrghBoundary
     Impl& d = *impl_;
 
     std::vector<int> t(d.nb);
-    bool total = false, fixesValue = false;
     for (int b = 0; b < d.nb; b++)
     {
         t[b] = static_cast<int>(types[b]);
-        total = total || types[b] == VoFPressureBc::prghTotalPressure;
-        fixesValue =
-            fixesValue
-         || types[b] == VoFPressureBc::prghTotalPressure
-         || types[b] == VoFPressureBc::fixedValue;
+        if (t[b] == pbcCoupled && !d.cplFlagHost(b))
+        {
+            throw std::runtime_error
+            (
+                "setPrghBoundary: coupled type on a face not given to"
+                " setCoupled"
+            );
+        }
     }
+    d.applyCoupledTypes(t, pbcCoupled);
+
+    bool total = false;
+    double fixes = 0;
+    for (int b = 0; b < d.nb; b++)
+    {
+        total = total || t[b] == pbcPrghTotal;
+        if (t[b] == pbcPrghTotal || t[b] == pbcFixedValue) fixes = 1;
+    }
+
+    // The reference level is set if any process fixes the value
+    if (d.comm) d.comm->max(&fixes, 1);
+    const bool fixesValue = fixes > 0;
 
     if (!fixesValue)
     {
@@ -3550,10 +4229,15 @@ void VoFSystem::pressureCorrector
     (
         n, d.A.get(), d.rho.get(), d.rAU.get(), d.rhorAU.get()
     );
+    GPU_CHECK_LAUNCH();
+
+    // rAU of the processor patches: 1/A of the neighbour cells
+    d.exchangeCells(d.rAU.get(), d.rAUb.get());
+
     rAUfKernel<<<d.grid(nAll), blockSize>>>
     (
         nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(), d.w.get(),
-        d.A.get(), d.rAU.get(), d.rAUf.get()
+        d.A.get(), d.rAU.get(), d.rAUb.get(), d.coupled(), d.rAUf.get()
     );
     GPU_CHECK_LAUNCH();
 
@@ -3567,15 +4251,19 @@ void VoFSystem::pressureCorrector
             n, nb, d.bCells.get(), d.UBcType.get(), d.A.get(), d.rAU.get(),
             Impl::view(d.H, d.Ub), Impl::view(d.HbyA, d.HbyAb)
         );
+        GPU_CHECK_LAUNCH();
+
+        // HbyA of the processor patches: the neighbour cell values
+        d.exchangeCells(d.HbyA, d.HbyAb);
 
         phiHbyAKernel<<<d.grid(nAll), blockSize>>>
         (
             nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(), d.w.get(),
             d.Sf.get(), d.magSf.get(), d.nonOrthDC.get(), d.bDC.get(),
-            Impl::view(d.HbyA, d.HbyAb), Impl::view(d.U0, d.U0),
+            Impl::view(d.HbyA, d.HbyAb), Impl::view(d.U0, d.U0b),
             d.phi0.get(), d.rhorAU.get(), d.rho.get(), d.rhob.get(),
-            d.stf.get(), d.ghf.get(), d.rAUf.get(), rDeltaT, ofSmall,
-            d.phig.get(), d.phiHbyA.get()
+            d.stf.get(), d.ghf.get(), d.rAUf.get(), d.rAUb.get(), d.coupled(),
+            rDeltaT, ofSmall, d.phig.get(), d.phiHbyA.get()
         );
 
         // constrainPressure and the p_rgh boundary update
@@ -3596,18 +4284,24 @@ void VoFSystem::pressureCorrector
         pressureBoundaryKernel<<<d.grid(nb), blockSize>>>
         (
             nb, nf, d.pType.get(), d.magSf.get(), d.bDC.get(),
-            d.rAUf.get(), d.pGrad.get(), d.prghb.get(), d.pIc.get(),
-            d.pBc.get()
+            d.rAUf.get(), d.pGrad.get(), d.prghb.get(), d.nonOrthDC.get(),
+            d.pIc.get(), d.pBc.get()
         );
         pressureCellKernel<<<d.grid(n), blockSize>>>
         (
             n, nf, d.cellFacePtr.get(), d.cellFace.get(), d.V.get(),
             d.pLapUpper.get(), d.phiHbyA.get(), d.pIc.get(), d.pBc.get(),
-            d.pDiag.get(), d.pSource.get()
+            d.cplFlag.get(), d.pDiag.get(), d.pSource.get()
         );
         GPU_CHECK_LAUNCH();
 
         d.pEqn.setCoeffs(d.pDiag.get(), d.pUpper.get(), nullptr, true);
+
+        if (d.comm)
+        {
+            d.gatherInterfaceCoeffs(d.pBc.get());
+            d.pEqn.setInterfaceCoeffs(d.ifCoeffs.get(), true);
+        }
 
         const bool isFinal = finalIter && corr == nCorr;
 
@@ -3623,14 +4317,18 @@ void VoFSystem::pressureCorrector
             nb, d.pType.get(), d.bCells.get(), d.bDC.get(), d.pGrad.get(),
             d.prgh.get(), d.prghb.get()
         );
+        GPU_CHECK_LAUNCH();
+
+        // p_rgh of the processor patches: neighbour cell values
+        d.exchangeCells(d.prgh.get(), d.prghb.get());
 
         // phi and U
         pressureFluxKernel<<<d.grid(nAll), blockSize>>>
         (
             nAll, nf, d.own.get(), d.nei.get(), d.bCells.get(),
             d.pUpper.get(), d.pIc.get(), d.pBc.get(), d.prgh.get(),
-            d.phiHbyA.get(), d.phig.get(), d.rAUf.get(), d.phi.get(),
-            d.ssf.get()
+            d.phiHbyA.get(), d.phig.get(), d.rAUf.get(), d.prghb.get(),
+            d.cplFlag.get(), d.phi.get(), d.ssf.get()
         );
         reconstructUKernel<<<d.grid(n), blockSize>>>
         (

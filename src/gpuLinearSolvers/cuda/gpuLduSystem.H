@@ -181,6 +181,9 @@ public:
     //- Sum the n values over all processes, in place
     virtual void sum(double* values, const int n) const = 0;
 
+    //- Maximum of the n values over all processes, in place
+    virtual void max(double* values, const int n) const = 0;
+
     //- Send the values of the interface face cells (in the order given to
     //  setInterfaces) and receive the neighbour values of the same faces
     virtual void exchange(const double* send, double* receive) const = 0;

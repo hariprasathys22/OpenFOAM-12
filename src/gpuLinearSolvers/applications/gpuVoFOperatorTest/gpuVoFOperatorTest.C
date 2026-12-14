@@ -35,6 +35,10 @@ Description
     Prints the relative L2 and maximum differences of each operator; they
     should be at round-off level.
 
+    In parallel (-parallel) each process runs the GPU operators on its
+    subdomain with the processor patches as coupled faces, against
+    OpenFOAM's parallel results; the differences are global.
+
 \*---------------------------------------------------------------------------*/
 
 #include "argList.H"
@@ -55,9 +59,12 @@ Description
 #include "OStringStream.H"
 #include "IStringStream.H"
 
+#include "processorFvPatch.H"
+
 #include "gpuVoFSystem.H"
 #include "gpuLduSystem.H"
 #include "gpuSolverControls.H"
+#include "gpuProcessorCommunicator.H"
 
 #include <memory>
 #include <type_traits>
@@ -134,7 +141,7 @@ labelList gpuPatches(const fvMesh& mesh)
 
         if (isA<emptyFvPatch>(fp)) continue;
 
-        if (fp.coupled())
+        if (fp.coupled() && !isA<processorFvPatch>(fp))
         {
             FatalErrorInFunction
                 << "Coupled patch " << fp.name() << " of type " << fp.type()
@@ -221,7 +228,11 @@ std::vector<gpuLinearSolvers::VoFBc> vectorBcTypes
 
         gpuLinearSolvers::VoFBc t = gpuLinearSolvers::VoFBc::fixedValue;
 
-        if (isA<zeroGradientFvPatchVectorField>(pf))
+        if (isA<processorFvPatch>(pf.patch()))
+        {
+            t = gpuLinearSolvers::VoFBc::coupled;
+        }
+        else if (isA<zeroGradientFvPatchVectorField>(pf))
         {
             t = gpuLinearSolvers::VoFBc::zeroGradient;
         }
@@ -269,7 +280,11 @@ void pressureBc
             gpuLinearSolvers::VoFPressureBc::zeroGradient;
         scalarField pp0(pf.size(), 0);
 
-        if (isA<fixedFluxPressureFvPatchScalarField>(pf))
+        if (isA<processorFvPatch>(pf.patch()))
+        {
+            t = gpuLinearSolvers::VoFPressureBc::coupled;
+        }
+        else if (isA<fixedFluxPressureFvPatchScalarField>(pf))
         {
             t = gpuLinearSolvers::VoFPressureBc::fixedFluxPressure;
         }
@@ -348,7 +363,11 @@ struct ScalarBc
             scalarField pvf(pf.size(), 0), pref(pf.size(), 0);
             scalarField pgrad(pf.size(), 0);
 
-            if (isA<mixedFvPatchScalarField>(pf))
+            if (isA<processorFvPatch>(pf.patch()))
+            {
+                t = gpuLinearSolvers::VoFBc::coupled;
+            }
+            else if (isA<mixedFvPatchScalarField>(pf))
             {
                 const mixedFvPatchScalarField& mpf =
                     refCast<const mixedFvPatchScalarField>(pf);
@@ -403,15 +422,28 @@ scalar compare
         }
     }
 
+    // Global norms in parallel; the values at the maximum are printed by
+    // the process holding it
+    const scalar localMaxD = maxD;
+    reduce(sumA, sumOp<scalar>());
+    reduce(sumD, sumOp<scalar>());
+    reduce(maxD, maxOp<scalar>());
+
     const scalar rel = Foam::sqrt(sumD)/max(Foam::sqrt(sumA), vSmall);
 
     Info<< "    " << name.c_str() << ": relative L2 " << rel
         << ", max |difference| " << maxD;
-    if (iMax >= 0)
+    if (!Pstream::parRun() && iMax >= 0)
     {
         Info<< " (OpenFOAM " << a[iMax] << ", GPU " << b[iMax] << ")";
     }
     Info<< endl;
+
+    if (Pstream::parRun() && iMax >= 0 && localMaxD == maxD && maxD > 0)
+    {
+        Pout<< "        at index " << iMax << " of " << n << ": OpenFOAM "
+            << a[iMax] << ", GPU " << b[iMax] << endl;
+    }
 
     return rel;
 }
@@ -582,10 +614,25 @@ int main(int argc, char *argv[])
     const label n = mesh.nCells();
     const label nAll = Sf.size();
 
+    // One device per process, by rank, in parallel runs
+    if (Pstream::parRun())
+    {
+        gpuLinearSolvers::setDevice(Pstream::myProcNo());
+    }
+
+    // Processor patch faces and their communication
+    const gpuProcessorCommunicator comm(mesh, patches);
+
     Info<< nl << "Region " << mesh.name() << ": " << n << " cells, "
         << nAll << " faces (" << mesh.nInternalFaces() << " internal)" << nl
         << "Using GPU " << gpuLinearSolvers::deviceDescription().c_str()
         << nl << endl;
+
+    if (Pstream::parRun())
+    {
+        Pout<< "Region " << mesh.name() << ": " << n << " cells, "
+            << comm.nCoupled() << " processor faces" << endl;
+    }
 
     // OpenFOAM results
     const volVectorField gradAlphaRef(fvc::grad(alpha1, "nHat"));
@@ -605,6 +652,7 @@ int main(int argc, char *argv[])
     // GPU results
     std::vector<scalar> gradAlpha(3*n), K_gpu(n), nHatf_gpu(nAll);
     std::vector<scalar> stf(nAll), alphaPhi(nAll);
+    double Co_gpu[4] = {0, 0, 0, 0};
 
     // GPU results of the alpha time step
     const label nb = bCells.size();
@@ -652,6 +700,18 @@ int main(int argc, char *argv[])
         gpuPtr.reset(new gpuLinearSolvers::VoFSystem(gm));
         gpuLinearSolvers::VoFSystem& gpu = *gpuPtr;
 
+        if (Pstream::parRun())
+        {
+            gpu.setCoupled
+            (
+                comm.nCoupled(),
+                comm.faces(),
+                comm.weights(),
+                comm.delta(),
+                &comm
+            );
+        }
+
         gpu.setAlpha
         (
             alpha1.primitiveField().begin(),
@@ -678,6 +738,8 @@ int main(int argc, char *argv[])
         gpu.getNHatf(nHatf_gpu.data());
         gpu.getSurfaceTensionForce(stf.data());
         gpu.getAlphaPhi(alphaPhi.data());
+
+        gpu.courantNumbers(Co_gpu[0], Co_gpu[1], Co_gpu[2], Co_gpu[3]);
 
         // Alpha time step: the fixed values of alpha1 are those of the new
         // time, as set by updateCoeffs in the alpha1Eqn construction
@@ -769,6 +831,38 @@ int main(int argc, char *argv[])
                 alphaPhi.data(),
                 nAll
             )
+        );
+    }
+
+    // Courant numbers as fluidSolver and twoPhaseVoFSolver::correctCoNum
+    // without 0.5*deltaT (global max and means)
+    {
+        const scalarField sumPhi
+        (
+            fvc::surfaceSum(mag(phi))().primitiveField()
+        );
+        const scalarField& a = alpha1.primitiveField();
+        const scalarField nearInterface
+        (
+            pos0(a - 0.01)*pos0(0.99 - a)
+        );
+        const scalarField& V = mesh.V();
+        const scalar sumV = gSum(V);
+
+        const double CoRef[4] =
+        {
+            gMax(sumPhi/V),
+            gSum(sumPhi)/sumV,
+            gMax(nearInterface*sumPhi/V),
+            gSum(nearInterface*sumPhi)/sumV
+        };
+
+        // compare() reduces: evaluate on the master only
+        const label nCo = Pstream::master() ? 4 : 0;
+        worst = max
+        (
+            worst,
+            compare("Courant numbers (max, mean, alpha)", CoRef, Co_gpu, nCo)
         );
     }
 

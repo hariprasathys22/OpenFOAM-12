@@ -444,6 +444,44 @@ original tolerances, metal volume 341.7 / 352.2 cm³ (CPU) vs 348.2 (GPU) at
 t = 0.5 s. Compare GPU and CPU runs by integral quantities (metal volume,
 mean temperatures, solidification time), not pointwise.
 
+### Filling operators in parallel (stage 2)
+
+`gpuVoFSystem` handles processor patches. A processor face is a boundary
+face whose value is the **neighbour cell value**: that is what OpenFOAM's
+`processorFvPatchField` stores after `evaluate()`. It is not the
+interpolated value that `coupledFvPatchField` stores. The GPU refreshes it
+by a host-staged exchange wherever OpenFOAM evaluates the field (alpha
+after each solve/correction, grad(alpha), K, grad(U), rAU, HbyA, p_rgh, U,
+U.oldTime()). On these faces each kernel uses OpenFOAM's coupled formula:
+
+- interpolation `w*vP + (1 - w)*vN` (not the internal `w*(vP - vN) + vN`);
+- `snGrad` with `nonOrthDeltaCoeffs`;
+- the vanLeer limiter and the linearUpwind correction with
+  `fvPatch::delta()` and the neighbour gradient;
+- interface compression kept on coupled faces;
+- MULES: neighbour extrema, no outlet test, and `min(lambda, lambdaNbr)`
+  exchanged after each limiter iteration;
+- upwind/laplacian coupled coefficients as processor interface
+  coefficients of the alpha and p_rgh solves (not in the source);
+- `relax()`: `D += ic.x`, `sumOff += |bc.x|`;
+- `H()` and `flux()` with `bc*vN`;
+- `ddtCouplingCoeff` kept.
+
+The Courant numbers and the flow-rate inlet sum are global. Test case:
+`~/cuda/runs/parVoF/np{1,2,4}` (vofTest at t = 3, scotch), set up and run
+by `~/parvof_setup.sh` and `~/parvof_run.sh`.
+
+| `gpuVoFOperatorTest` | serial | 2 ranks | 4 ranks |
+|---|---|---|---|
+| interface + alphaPhi + Courant | 1.1e-15 | 4.5e-15 | 2.3e-15 |
+| MULES alpha step | 3.4e-13 | 1.5e-12 | 3.7e-13 |
+| interface of new alpha | 9.3e-16 | 7.4e-16 | 5.7e-15 |
+| momentum matrix, A, H | 1.1e-16 | 1.1e-16 | 1.1e-16 |
+| pressure corrector (solver tol.) | 2.1e-9 | 6.3e-10 | 1.4e-9 |
+
+The serial results are unchanged; the solver residuals vary in their last
+digits from run to run (atomicAdd reductions).
+
 ---
 
 ## 6. Gotchas learned
@@ -521,9 +559,14 @@ mean temperatures, solidification time), not pointwise.
      as close to the CPU reference as serial GPU. Much slower on one GPU
      (8 s serial, 39 s on 2 ranks, 89 s on 4: ranks take turns on the card
      and each iteration has several GPU-host-MPI round trips).
-   - Next: stage 2, the VoF/momentum/pressure kernels with processor
-     patches; stage 3, energy and the metal-mould coupling across ranks;
-     stage 4, gpuCastingFoam in parallel. Speed-up needs 2+ GPUs; then
-     CUDA-aware MPI and fewer reductions per iteration.
+   - Stage 2 *done*: `gpuVoFSystem` (interface, MULES, momentum matrix,
+     pressure corrector, Courant numbers) with processor patches
+     (`VoFSystem::setCoupled`, `applications/include/gpuProcessorCommunicator.H`);
+     `gpuVoFOperatorTest -parallel` at round-off on 2 and 4 ranks (section 5).
+     Exchanges are per field component (9 for grad(U)); batch them later.
+   - Next: stage 3, energy (`gpuSolidificationSystem`) and the metal-mould
+     coupling, whose matching faces can sit on different ranks; stage 4,
+     gpuCastingFoam in parallel against parallel foamMultiRun. Speed-up
+     needs 2+ GPUs; then CUDA-aware MPI and fewer reductions per iteration.
 6. **Regression tests**: *done*, `src/gpuLinearSolvers/test/gpuRegression`
    and `test/gpuIcoFoamTest`. Run them before/after every change.

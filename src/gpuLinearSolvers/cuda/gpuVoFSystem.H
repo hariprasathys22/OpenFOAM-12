@@ -48,6 +48,15 @@ Description
     Faces are numbered internal faces first, followed by the faces of all
     non-empty patches. Vectors are passed as interleaved (x y z) triplets.
 
+    Parallel runs: the faces of the processor patches are boundary faces
+    declared with setCoupled. As in OpenFOAM their boundary values are the
+    neighbour cell values, refreshed by an exchange through the
+    Communicator wherever OpenFOAM evaluates the processor patch fields,
+    and every operator uses OpenFOAM's coupled patch expressions on them
+    (w*vP + (1 - w)*vN interpolation, processor interface coefficients of
+    the alpha and p_rgh equations, the MULES limiter across the patches).
+    Reductions (Courant numbers, flow rate) are global.
+
     All errors are reported by throwing std::runtime_error.
 
 SourceFiles
@@ -77,7 +86,11 @@ enum class VoFBc : int
     //- mixed (e.g. inletOutlet):
     //  snGrad = valueFraction*(refValue - internal)*deltaCoeffs
     //         + (1 - valueFraction)*refGrad
-    mixed = 2
+    mixed = 2,
+
+    //- processor: the value is the neighbour cell value (the faces given
+    //  to setCoupled; their type is set automatically)
+    coupled = 3
 };
 
 
@@ -95,7 +108,10 @@ enum class VoFPressureBc : int
     fixedValue = 2,
 
     //- zeroGradient
-    zeroGradient = 3
+    zeroGradient = 3,
+
+    //- processor (the faces given to setCoupled; set automatically)
+    coupled = 4
 };
 
 
@@ -159,6 +175,25 @@ public:
     ~VoFSystem();
 
     void operator=(const VoFSystem&) = delete;
+
+
+    // Parallel
+
+        //- Declare the processor patch faces: their indices into the
+        //  boundary faces (increasing; the order of the Communicator
+        //  exchange), their patch weights and patch delta vectors
+        //  (fvPatch::delta(), interleaved) and the communicator, which must
+        //  outlive the VoFSystem. Call once, before setting fields and
+        //  boundary conditions: the boundary condition types of these faces
+        //  are coupled.
+        void setCoupled
+        (
+            const int nCoupled,
+            const int* faces,
+            const double* weights,
+            const double* delta,
+            const Communicator* comm
+        );
 
 
     // Fields
